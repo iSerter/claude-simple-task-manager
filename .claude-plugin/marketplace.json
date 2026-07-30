@@ -1,0 +1,19 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "simple-task-manager",
+  "description": "Markdown task queue for Claude Code: numbered task documents, a derived index, and plan-then-implement execution.",
+  "owner": {
+    "name": "Ilyas Serter"
+  },
+  "plugins": [
+    {
+      "name": "simple-task-manager",
+      "description": "A task queue that is just markdown files. Numbered task documents in tasks/, a derived index.json of statuses, and commands to sync new documents, archive finished ones, and plan-then-implement whatever is next.",
+      "author": {
+        "name": "Ilyas Serter"
+      },
+      "source": "./",
+      "category": "productivity"
+    }
+  ]
+}

@@ -1,0 +1,18 @@
+{
+  "name": "simple-task-manager",
+  "version": "0.1.0",
+  "description": "A task queue that is just markdown files. Numbered task documents in tasks/, a derived index.json of statuses, and commands to sync new documents, archive finished ones, and plan-then-implement whatever is next.",
+  "author": {
+    "name": "Ilyas Serter"
+  },
+  "license": "MIT",
+  "homepage": "https://github.com/iSerter/claude-simple-task-manager",
+  "keywords": [
+    "tasks",
+    "task-management",
+    "planning",
+    "workflow",
+    "markdown",
+    "productivity"
+  ]
+}
