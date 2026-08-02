@@ -3,67 +3,58 @@ description: Plan and implement the next task in the queue, then mark it complet
 argument-hint: "[--id 03] [--no-plan] [--commit]"
 ---
 
-Implement the next task. Arguments (all optional): $ARGUMENTS
+Implement the next task, with me watching. Arguments (all optional): $ARGUMENTS
 
-- `--id <id|number>` → implement this task instead of whatever `next` picks.
+- `--id <id|number>` → implement this task instead of whatever the queue picks.
 - `--no-plan` → skip the planning step and implement directly. Only when the user asks.
 - `--commit` → commit the work when it lands. **Without this flag, do not commit anything.**
 
-Use the `simple-tasks-management` skill for every status change. Procedure:
+For the unattended equivalent — no planning gate, disposable worktree, runs from a scheduler — use
+`/simple-task-manager:autopilot` instead.
 
 ### 1. Pick the task
 
 ```sh
-node ${CLAUDE_PLUGIN_ROOT}/scripts/tasks.mjs next --json
+node ${CLAUDE_PLUGIN_ROOT}/scripts/autopilot.mjs pick --json
 ```
 
-Exit code 3 means nothing is eligible — report why (empty queue, or everything blocked / waiting on
-an unfinished dependency) and stop. Do not invent work. With `--id`, use
-`node ${CLAUDE_PLUGIN_ROOT}/scripts/tasks.mjs list --all --json` to resolve it instead.
+Add `--id <id>` to target a specific one. Exit code 3 means nothing is eligible — report the `reason`
+it gives and stop. Do not invent work. If the output lists `placeholders`, the document was never
+written: say so and stop.
 
-### 2. Read it
+### 2. Read it, then claim it
 
-Read the whole task document. Its Context section names the files to open — open them. If the
-document is still full of template placeholders, stop and tell the user it needs writing first.
-
-### 3. Claim it
+Read the whole task document and every file its Context section names, then:
 
 ```sh
 node ${CLAUDE_PLUGIN_ROOT}/scripts/tasks.mjs set <id> in_progress
 ```
 
-### 4. Plan, unless `--no-plan`
+### 3. Plan, unless `--no-plan`
 
-Call `EnterPlanMode`, then research the codebase against the task's Context and Steps and write a
-plan to the plan file. Call `ExitPlanMode` to get approval. **Do not write any implementation code
-before the user approves.**
+Call `EnterPlanMode`, research the codebase against the task's Context and Steps, and write the plan.
+Call `ExitPlanMode` to get approval. **Do not write any implementation code before the user
+approves.** If planning shows the task is wrong — the problem no longer exists, the steps are stale,
+or it is really two tasks — say so in the plan rather than implementing it anyway.
 
-(This is the plugin's equivalent of running `/plan @tasks/<document>` — a slash command cannot invoke
-another slash command, so the planning step is entered directly instead.)
+### 4. Implement
 
-If planning shows the task is wrong — the problem no longer exists, the steps are based on stale
-assumptions, or it is really two tasks — say so in the plan rather than implementing it anyway.
+Follow `${CLAUDE_PLUGIN_ROOT}/prompts/implement-task.md` — read it and do what it says. That file is
+the shared definition of this step; do not substitute your own procedure for it.
 
-### 5. Implement
+### 5. Verify and close out
 
-Work through the task's Steps. Follow the surrounding code's conventions, not the task's phrasing,
-where they conflict.
+```sh
+node ${CLAUDE_PLUGIN_ROOT}/scripts/autopilot.mjs finish <id>
+```
 
-### 6. Verify
+This runs the task's own Acceptance command, sets the status from the real exit code, and appends the
+blocker to Notes if it failed. **Report its actual output.** Do not set the status by hand — `finish`
+owns it, so the interactive and unattended paths agree on what "done" means.
 
-Run the exact command in the task's Acceptance section and check each assertion. **Report the real
-output**, including failures. Do not mark a task completed on the strength of "it should work".
-
-### 7. Close it out
-
-- Everything passed → `node ${CLAUDE_PLUGIN_ROOT}/scripts/tasks.mjs set <id> completed`
-- Could not finish → `set <id> blocked`, and append to the document's Notes section what is blocking
-  and what would unblock it.
+Pass `--commit` through to `finish` when the user asked for a commit: it makes one commit containing
+the implementation and the `tasks/` changes together. If the current branch is the default branch,
+create a branch first.
 
 If the work turned up something worth doing later, offer to write it as a new task — do not silently
 expand this one's scope.
-
-### 8. Commit — only with `--commit`
-
-One commit containing the implementation and the `tasks/` changes together, with the task id and
-title in the message. If the current branch is the default branch, create a branch first.

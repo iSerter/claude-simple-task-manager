@@ -116,6 +116,28 @@ history survives. Run `--dry-run` first and show the user what will move.
 index entries disappear with them — git history becomes the only record. Only pass it when the user
 explicitly asks to delete, and say what it costs before you do.
 
+## Autopilot
+
+`scripts/autopilot.mjs` implements one task per invocation with no human in the loop — headless
+Claude in a disposable git worktree, verified against the task's own Acceptance command, then
+fast-forwarded onto the branch. It is normally driven by a scheduler.
+
+```sh
+node ${CLAUDE_PLUGIN_ROOT}/scripts/autopilot.mjs status   # or pick, digest, report, run
+```
+
+Two consequences for how you write tasks, both of which matter more here than in an interactive
+session, because there is nobody to ask:
+
+- **A task with no runnable Acceptance command cannot be verified.** Autopilot still lands it, but
+  marks it `model-only` in the digest — on the model's word alone. A real command is what turns the
+  Acceptance section from documentation into a gate.
+- **A document left full of template placeholders is marked `blocked` without being implemented**, so
+  a half-written task quietly stalls instead of producing wrong work.
+
+`docs/autopilot.md` is the operator guide. Do not set a task's status by hand to "retry" something
+autopilot blocked — read the blocker it appended to Notes, fix that, then `set <id> pending`.
+
 ## When not to create a task
 
 If the user wants something done now and it is a small change, just do it. A task document for a

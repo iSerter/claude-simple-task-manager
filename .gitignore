@@ -1,3 +1,6 @@
 .DS_Store
 node_modules/
 *.log
+
+# autopilot run state: worktrees, run records, ledger, digest
+.autopilot/

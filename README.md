@@ -40,6 +40,7 @@ Requires Node 18+ (already present if you run Claude Code). No npm install.
 | `/simple-task-manager:list` | Show the queue and what is up next |
 | `/simple-task-manager:sync` | Pick up task documents added or edited by hand |
 | `/simple-task-manager:implement-next-task` | Plan the next task, get approval, implement it, mark it done |
+| `/simple-task-manager:autopilot` | Drive the unattended runner: status, digest, a single run, scheduling |
 | `/simple-task-manager:clear` | Archive completed documents into `tasks/archive/` |
 
 You do not have to use the commands. The `simple-tasks-management` skill triggers on intent — "add a
@@ -56,6 +57,28 @@ document.
 - `--id 03` — implement a specific task instead of the next one
 - `--no-plan` — skip planning and implement directly
 - `--commit` — commit the work; without it, nothing is committed
+
+## Autopilot
+
+The same work with nobody watching. `scripts/autopilot.mjs` takes one task, implements it with a
+headless Claude Code run **in a disposable git worktree**, verifies it against the task's own
+Acceptance command, and fast-forwards the result onto your branch.
+
+```sh
+cd your-project
+node /path/to/simple-task-manager/scripts/autopilot.mjs run
+node /path/to/simple-task-manager/scripts/autopilot.mjs install-launchd --interval 5400
+```
+
+Because the work happens in a worktree, your checkout is never the working directory: it runs with
+your uncommitted changes present, and you can keep editing while it goes. A failed attempt is deleted
+with the worktree — only the `blocked` status and the reason reach your branch. An empty queue exits
+immediately without spawning anything.
+
+Verification is not the model's word for it: the runner extracts the fenced command under
+`## Acceptance` and runs it itself, and nothing lands unless it exits 0.
+
+Read `.autopilot/DIGEST.md` when you get back. Full guide: [docs/autopilot.md](docs/autopilot.md).
 
 ## The data model
 
