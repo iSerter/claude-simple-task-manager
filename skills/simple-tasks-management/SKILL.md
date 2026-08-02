@@ -54,7 +54,9 @@ Run from the project root. No install step, no dependencies — Node 18+ only.
 | `clear [--dry-run] [--include-cancelled] [--delete]` | Archive finished documents. |
 | `validate` | Report drift, duplicate numbers, unknown or circular dependencies. |
 
-`--dir` (or `SIMPLE_TASKS_DIR`) points at a different folder; default is `tasks`.
+`--dir` (or `SIMPLE_TASKS_DIR`) points at a different folder; default is `tasks`. Run from a
+subdirectory, the commands use the queue at the repository root instead of creating one where you
+are; only `init` makes a queue in the current directory.
 
 `new` refuses a `--depends-on` id that does not exist, because a task waiting on a nonexistent id is
 never eligible and would stall silently. Pass `--force` only when the dependency is a task you are

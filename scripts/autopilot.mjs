@@ -14,6 +14,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -314,13 +315,47 @@ function loadConfig(repoRoot) {
   return { ...DEFAULTS, ...raw, configPath: file };
 }
 
+// The tasks directory is a path *inside* the repository: it is committed, it is
+// passed to `git add`, and it is handed to tasks.mjs as a `--dir` resolved
+// against a workspace that is not always the checkout.
+//
+// An absolute or `../` value used to be joined onto the repo root regardless
+// (`path.join(repoRoot, '/abs/tasks')`), so the runner reported "no tasks/
+// directory" for a queue that plainly exists while tasks.mjs, resolving the same
+// flag against the cwd, used the real one. Refusing it at preflight is the only
+// honest answer: everything downstream assumes repo-relative.
+function resolveTasksRel(repoRoot, requested) {
+  const real = (target) => {
+    try {
+      return fs.realpathSync(target);
+    } catch {
+      return target;
+    }
+  };
+  const absolute = path.resolve(repoRoot, requested);
+  let relative = path.relative(repoRoot, absolute);
+  // /tmp is a symlink on macOS, so an absolute path the user typed can look
+  // like an escape when it is the same directory by another name.
+  if (relative.startsWith('..')) relative = path.relative(real(repoRoot), real(absolute));
+  if (!relative || relative.startsWith('..')) {
+    die(
+      `the tasks directory must be inside the repository — "${requested}" resolves outside ${repoRoot}`,
+      EXIT.preflight,
+    );
+  }
+  return relative;
+}
+
 function context(flags) {
   const cwd = process.cwd();
   const repoRoot = gitLine(['rev-parse', '--show-toplevel'], cwd);
   if (!repoRoot) die('not inside a git repository', EXIT.preflight);
 
   const config = loadConfig(repoRoot);
-  const tasksRel = flags.dir || config.tasksDir || process.env.SIMPLE_TASKS_DIR || 'tasks';
+  const tasksRel = resolveTasksRel(
+    repoRoot,
+    flags.dir || config.tasksDir || process.env.SIMPLE_TASKS_DIR || 'tasks',
+  );
   const stateDir = path.join(repoRoot, STATE_DIRNAME);
 
   return {
@@ -1989,6 +2024,28 @@ function cmdDoctor(flags) {
   check('daily budget', budget <= 0 || spent < budget, `$${spent.toFixed(2)} of $${budget.toFixed(2)}`);
   check('config', true, ctx.config.configPath || `defaults (no ${CONFIG_NAME})`);
 
+  // A scheduled job hardcodes the path of the plugin checkout that installed
+  // it, because ${CLAUDE_PLUGIN_ROOT} does not exist outside a Claude session.
+  // Reinstalling the plugin elsewhere therefore leaves a timer firing a script
+  // that is no longer there — every 90 minutes, into a log nobody reads.
+  const installedScript = path.join(HERE, 'autopilot.mjs');
+  for (const entry of scheduledEntries(ctx.repoRoot)) {
+    let text = '';
+    try {
+      text = fs.readFileSync(entry.file, 'utf8');
+    } catch {
+      /* unreadable is as broken as wrong */
+    }
+    const current = text.includes(installedScript);
+    check(
+      `${entry.kind} schedule`,
+      current,
+      current
+        ? path.basename(entry.file)
+        : `${path.basename(entry.file)} runs a different checkout — re-run install-${entry.kind}`,
+    );
+  }
+
   if (flags.probe) {
     if (version.code !== 0) {
       check('guardrail probes', false, 'skipped — claude not on PATH');
@@ -2014,8 +2071,70 @@ function cmdDoctor(flags) {
 
 // ----------------------------------------------------------------- launchd
 
+const LAUNCHD_PREFIX = 'com.simple-task-manager.autopilot.';
+const SYSTEMD_PREFIX = 'simple-task-manager-autopilot-';
+
 function plistPath(label) {
   return path.join(os.homedir(), 'Library', 'LaunchAgents', `${label}.plist`);
+}
+
+function systemdUnitDir() {
+  return path.join(os.homedir(), '.config', 'systemd', 'user');
+}
+
+// The label is the scheduler's primary key, and one plugin install serves every
+// repo on the machine. Basenames repeat constantly — `api`, `web`, `app` — so a
+// name built from the basename alone meant installing autopilot in the second
+// `api` booted the first one out, silently, with both plists claiming the same
+// label. The digest makes the whole path part of the identity; the basename
+// stays in front so `launchctl list` is still readable.
+export function projectSlug(project) {
+  const base = path.basename(project).replace(/[^A-Za-z0-9.-]/g, '-') || 'repo';
+  return `${base}-${createHash('sha1').update(project).digest('hex').slice(0, 8)}`;
+}
+
+// What the same project was called before the digest existed. Only uninstall
+// and doctor look for it, so an install made by an older version can still be
+// found and removed rather than left running forever.
+function legacySlug(project) {
+  return path.basename(project).replace(/[^A-Za-z0-9.-]/g, '-');
+}
+
+function slugsFor(project) {
+  return [...new Set([projectSlug(project), legacySlug(project)])];
+}
+
+// Every scheduler file writes the project into its WorkingDirectory, which is
+// the only way to tell whether a *legacy* entry is ours: the pre-digest name is
+// exactly the one that cannot distinguish ~/work/api from ~/side/api, so
+// claiming it by name alone would uninstall the neighbour's schedule.
+function ownsProject(file, project) {
+  try {
+    return fs.readFileSync(file, 'utf8').includes(project);
+  } catch {
+    return false;
+  }
+}
+
+// Scheduler entries that exist on disk for this project, current or legacy.
+// Both platforms are listed on both: a home directory shared between machines
+// carries the other one's units, and a stale entry is worth reporting wherever
+// it is found.
+function scheduledEntries(project) {
+  const current = projectSlug(project);
+  const entries = [];
+  for (const slug of slugsFor(project)) {
+    const candidates = [
+      { kind: 'launchd', file: plistPath(`${LAUNCHD_PREFIX}${slug}`) },
+      { kind: 'systemd', file: path.join(systemdUnitDir(), `${SYSTEMD_PREFIX}${slug}.service`) },
+    ];
+    for (const entry of candidates) {
+      if (!fs.existsSync(entry.file)) continue;
+      if (slug !== current && !ownsProject(entry.file, project)) continue;
+      entries.push(entry);
+    }
+  }
+  return entries;
 }
 
 // Project paths are user data and end up inside XML elements.
@@ -2029,15 +2148,31 @@ function xml(value) {
 function cmdInstallLaunchd(flags) {
   if (process.platform !== 'darwin') die('install-launchd is macOS only; use systemd or cron elsewhere');
   const project = path.resolve(flags.project || process.cwd());
-  const slug = path.basename(project).replace(/[^A-Za-z0-9.-]/g, '-');
-  const label = `com.simple-task-manager.autopilot.${slug}`;
+  const label = `${LAUNCHD_PREFIX}${projectSlug(project)}`;
   const file = plistPath(label);
 
+  const agents = () => scheduledEntries(project).filter((entry) => entry.kind === 'launchd');
+  const unload = (plist) => {
+    run('launchctl', ['bootout', `gui/${process.getuid()}/${path.basename(plist, '.plist')}`]);
+    fs.rmSync(plist, { force: true });
+  };
+
   if (flags.uninstall) {
-    run('launchctl', ['bootout', `gui/${process.getuid()}/${label}`]);
-    if (fs.existsSync(file)) fs.rmSync(file);
-    process.stdout.write(`removed ${file}\n`);
+    const removed = agents().map((entry) => {
+      unload(entry.file);
+      return entry.file;
+    });
+    process.stdout.write(
+      removed.length ? `removed ${removed.join('\n        ')}\n` : `nothing installed for ${project}\n`,
+    );
     return;
+  }
+
+  // An install made before labels carried the path digest answers to a
+  // different name, so it would keep firing alongside this one.
+  for (const entry of agents().filter((candidate) => candidate.file !== file)) {
+    unload(entry.file);
+    note(`replaced the earlier agent at ${entry.file}`);
   }
 
   const interval = Math.max(60, num(flags.interval, 5400));
@@ -2096,18 +2231,38 @@ function cmdInstallLaunchd(flags) {
 function cmdInstallSystemd(flags) {
   if (process.platform === 'win32') die('install-systemd is for Linux; Windows is unsupported');
   const project = path.resolve(flags.project || process.cwd());
-  const slug = path.basename(project).replace(/[^A-Za-z0-9.-]/g, '-');
-  const unit = `simple-task-manager-autopilot-${slug}`;
-  const unitDir = path.join(os.homedir(), '.config', 'systemd', 'user');
+  const slug = projectSlug(project);
+  const unit = `${SYSTEMD_PREFIX}${slug}`;
+  const unitDir = systemdUnitDir();
   const serviceFile = path.join(unitDir, `${unit}.service`);
   const timerFile = path.join(unitDir, `${unit}.timer`);
 
+  // Current and pre-digest names both, but only the ones that are really this
+  // project's: see projectSlug and ownsProject.
+  const timers = () =>
+    scheduledEntries(project)
+      .filter((entry) => entry.kind === 'systemd')
+      .map((entry) => path.basename(entry.file, '.service'));
+  const disable = (name) => {
+    run('systemctl', ['--user', 'disable', '--now', `${name}.timer`]);
+    for (const file of [`${name}.service`, `${name}.timer`]) {
+      fs.rmSync(path.join(unitDir, file), { force: true });
+    }
+  };
+
   if (flags.uninstall) {
-    run('systemctl', ['--user', 'disable', '--now', `${unit}.timer`]);
-    for (const file of [serviceFile, timerFile]) if (fs.existsSync(file)) fs.rmSync(file);
+    const removed = timers();
+    for (const name of removed) disable(name);
     run('systemctl', ['--user', 'daemon-reload']);
-    process.stdout.write(`removed ${unit}\n`);
+    process.stdout.write(
+      removed.length ? `removed ${removed.join(', ')}\n` : `nothing installed for ${project}\n`,
+    );
     return;
+  }
+
+  for (const name of timers().filter((candidate) => candidate !== unit)) {
+    disable(name);
+    note(`replaced the earlier timer ${name}.timer`);
   }
 
   const interval = Math.max(60, num(flags.interval, 5400));

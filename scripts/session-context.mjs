@@ -30,14 +30,36 @@ function quit() {
   process.exit(0);
 }
 
+function gitRoot(cwd) {
+  const result = spawnSync('git', ['rev-parse', '--show-toplevel'], {
+    cwd,
+    encoding: 'utf8',
+    timeout: 5_000,
+  });
+  return result.status === 0 ? result.stdout.trim() : null;
+}
+
+// A session started in a subdirectory is still a session in that project, and
+// the queue — like the `sessionContext: false` opt-out that silences this hook —
+// lives at the root. Anchoring the same way tasks.mjs does keeps the hook from
+// going silent in exactly the repos that use the plugin most heavily.
+function projectRoot(cwd, dir) {
+  if (fs.existsSync(path.resolve(cwd, dir))) return cwd;
+  for (const root of [gitRoot(cwd), process.env.CLAUDE_PROJECT_DIR]) {
+    if (root && fs.existsSync(path.resolve(root, dir))) return path.resolve(root);
+  }
+  return null;
+}
+
 function main() {
   const cwd = process.cwd();
   const dir = process.env.SIMPLE_TASKS_DIR || 'tasks';
-  if (!fs.existsSync(path.join(cwd, dir))) quit();
+  const root = projectRoot(cwd, dir);
+  if (!root) quit();
 
   // Opt out per project.
   try {
-    const configPath = path.join(cwd, CONFIG_NAME);
+    const configPath = path.join(root, CONFIG_NAME);
     if (fs.existsSync(configPath)) {
       const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
       if (config && config.sessionContext === false) quit();
@@ -47,7 +69,7 @@ function main() {
   }
 
   const result = spawnSync(process.execPath, [TASKS_CLI, 'list', '--json', '--dir', dir], {
-    cwd,
+    cwd: root,
     encoding: 'utf8',
     timeout: 10_000,
     maxBuffer: 16 * 1024 * 1024,
@@ -78,7 +100,7 @@ function main() {
   // `next` is the same question the queue answers everywhere else, asked
   // through the same code path so the hook can never disagree with it.
   const picked = spawnSync(process.execPath, [TASKS_CLI, 'next', '--json', '--dir', dir], {
-    cwd,
+    cwd: root,
     encoding: 'utf8',
     timeout: 10_000,
   });
@@ -91,8 +113,12 @@ function main() {
     }
   }
 
+  // Named relative to where the session actually is, so a subdirectory session
+  // is told the queue is up at ../../tasks/ rather than somewhere it is not.
+  const where = root === cwd ? dir : path.relative(cwd, path.resolve(root, dir)) || dir;
+
   const line =
-    `simple-task-manager: ${parts.join(', ')} in ${dir}/` +
+    `simple-task-manager: ${parts.join(', ')} in ${where}/` +
     (next ? ` · next: ${next.id} (${next.priority})` : '') +
     (next ? '' : ' · nothing eligible');
 

@@ -8,6 +8,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -346,9 +347,45 @@ function writeDocument(file, meta, extras, body) {
 
 // ------------------------------------------------------------------ scanning
 
-function resolveDir(flags) {
-  const dir = flags.dir || process.env.SIMPLE_TASKS_DIR || 'tasks';
-  return path.resolve(process.cwd(), dir);
+function gitRoot(cwd) {
+  const result = spawnSync('git', ['rev-parse', '--show-toplevel'], {
+    cwd,
+    encoding: 'utf8',
+    timeout: 5_000,
+  });
+  return result.status === 0 ? result.stdout.trim() : null;
+}
+
+// The queue belongs to the project, not to whichever directory the command was
+// typed in. Resolving against the cwd alone means a session started one level
+// down — a monorepo package, a `cd` inside a Bash call — quietly starts a
+// *second* queue at packages/api/tasks/, which autopilot never sees because it
+// anchors on the repository root. Two queues, no error, and the work in the
+// wrong one is invisible.
+//
+// The anchoring is deliberately narrow: only a relative path, only when the cwd
+// has no such directory of its own, only onto a root that already has one, and
+// never for `init` — which is the one command whose entire job is to make a
+// queue *here*, and so the way a monorepo package opts into its own. A command
+// run at the root is unchanged, including the git call, which that path skips.
+let RESOLVED_DIR = null;
+
+function resolveDir(flags, anchor = true) {
+  if (RESOLVED_DIR) return RESOLVED_DIR;
+  const requested = flags.dir || process.env.SIMPLE_TASKS_DIR || 'tasks';
+  const cwd = process.cwd();
+  RESOLVED_DIR = path.resolve(cwd, requested);
+  if (!anchor || path.isAbsolute(requested) || fs.existsSync(RESOLVED_DIR)) return RESOLVED_DIR;
+
+  for (const root of [gitRoot(cwd), process.env.CLAUDE_PROJECT_DIR]) {
+    if (!root) continue;
+    const candidate = path.resolve(root, requested);
+    if (candidate !== RESOLVED_DIR && fs.existsSync(candidate)) {
+      RESOLVED_DIR = candidate;
+      break;
+    }
+  }
+  return RESOLVED_DIR;
 }
 
 function indexPath(dir) {
@@ -1003,4 +1040,8 @@ if (!commands[command]) fail(`unknown command "${command}"\n\n${HELP}`);
 // Every command is a read-modify-write over the same documents and index, so
 // they all run under the directory lock — including the read-only ones, which
 // still re-derive the index on the way through.
-withLock(resolveDir(flags), commands[command]);
+//
+// Resolving the directory here rather than inside each command also fixes it
+// for the whole process: the lock and the command can never disagree about
+// which queue they are working on.
+withLock(resolveDir(flags, command !== 'init'), commands[command]);

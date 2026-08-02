@@ -178,6 +178,11 @@ node scripts/tasks.mjs validate        # exit 2 on drift, duplicate numbers, dep
 `--json` on any command gives machine-readable output. `--dir` (or `SIMPLE_TASKS_DIR`) points at a
 folder other than `tasks`.
 
+The queue belongs to the project, not to the directory you happen to be in: run from a subdirectory
+and the commands find the queue at the repository root rather than starting a second one beside you.
+`init` is the exception — it always creates the queue where you run it, which is how a monorepo
+package opts into a queue of its own.
+
 `new` refuses a `--depends-on` id that does not exist, because a task waiting on a nonexistent id is
 never eligible and would stall the queue silently; `--force` overrides it.
 

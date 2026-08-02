@@ -139,6 +139,36 @@ describe('output', () => {
   });
 });
 
+// A session started one level down is still a session in that project. The
+// queue and the opt-out both live at the root, so looking only at the cwd made
+// the hook go silent in the repos most likely to be using it.
+describe('a session started in a subdirectory', () => {
+  function subdir(repo) {
+    const dir = path.join(repo, 'packages', 'api');
+    fs.mkdirSync(dir, { recursive: true });
+    return dir;
+  }
+
+  test('reports the queue at the root, named relative to where the session is', () => {
+    const dir = makeRepo();
+    tasks(dir, 'init');
+    tasks(dir, 'new', '--title', 'Something');
+    const line = context(hook(subdir(dir)));
+    assert.match(line, /1 pending/);
+    assert.match(line, /in \.\.\/\.\.\/tasks\//);
+    rm(dir);
+  });
+
+  test('honours sessionContext: false written at the root', () => {
+    const dir = makeRepo();
+    tasks(dir, 'init');
+    tasks(dir, 'new', '--title', 'Something');
+    write(dir, '.autopilot.json', JSON.stringify({ sessionContext: false }));
+    assert.equal(hook(subdir(dir)).stdout.trim(), '');
+    rm(dir);
+  });
+});
+
 describe('side effects', () => {
   test('writes nothing — a session start cannot dirty the repo', () => {
     const dir = makeRepo();

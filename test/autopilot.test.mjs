@@ -28,6 +28,7 @@ import {
   stubEnv,
   AUTOPILOT_CLI,
 } from './helpers.mjs';
+import { projectSlug } from '../scripts/autopilot.mjs';
 
 // A repo with a queue, a committed task, and a stub claude on PATH.
 function scenario({ doc = taskDoc(), stub = {}, config = null } = {}) {
@@ -673,6 +674,112 @@ describe('doctor and status', () => {
     assert.equal(result.code, EXIT.preflight);
     rm(dir);
     rm(bin);
+  });
+});
+
+// tasks.mjs resolves --dir against the cwd; the runner resolved it against the
+// repository root with path.join, so an absolute path became repoRoot + the
+// whole path and the two halves worked on different directories. Everything
+// downstream — git add, the worktree copy of the document — assumes the queue
+// is inside the repo, so anything else is a preflight failure.
+describe('the tasks directory', () => {
+  test('an absolute --dir inside the repository is accepted', () => {
+    const s = scenario({});
+    const result = s.ap('status', '--json', '--dir', path.join(s.repo, 'tasks'));
+    assert.equal(result.code, EXIT.ok, result.stderr);
+    const payload = JSON.parse(result.stdout);
+    assert.equal(payload.tasksDir, 'tasks');
+    assert.equal(payload.queue.pending, 1);
+    s.cleanup();
+  });
+
+  test('a directory outside the repository fails preflight', () => {
+    const s = scenario({});
+    const outside = mktemp();
+    const result = s.ap('status', '--dir', outside);
+    assert.equal(result.code, EXIT.preflight);
+    assert.match(result.stderr, /must be inside the repository/);
+    rm(outside);
+    s.cleanup();
+  });
+
+  test('so does a ../ escape', () => {
+    const s = scenario({});
+    const result = s.ap('status', '--dir', '../elsewhere');
+    assert.equal(result.code, EXIT.preflight);
+    assert.match(result.stderr, /must be inside the repository/);
+    s.cleanup();
+  });
+
+  test('a nested directory inside the repository still works', () => {
+    const s = scenario({});
+    fs.mkdirSync(path.join(s.repo, 'ops'), { recursive: true });
+    fs.renameSync(path.join(s.repo, 'tasks'), path.join(s.repo, 'ops', 'queue'));
+    const payload = JSON.parse(s.ap('status', '--json', '--dir', 'ops/queue').stdout);
+    assert.equal(payload.tasksDir, 'ops/queue');
+    assert.equal(payload.queue.pending, 1);
+    s.cleanup();
+  });
+});
+
+// One plugin install serves every repo on the machine, and the scheduler label
+// is a primary key. Built from the basename alone, ~/work/api and ~/side/api
+// claimed the same one: installing the second booted the first out.
+describe('scheduling identity', () => {
+  test('two projects sharing a basename get different labels', () => {
+    assert.notEqual(projectSlug('/home/dev/work/api'), projectSlug('/home/dev/side/api'));
+  });
+
+  test('the label still starts with the readable basename', () => {
+    assert.match(projectSlug('/home/dev/work/api'), /^api-[0-9a-f]{8}$/);
+  });
+
+  test('the same path is always the same label', () => {
+    assert.equal(projectSlug('/home/dev/work/api'), projectSlug('/home/dev/work/api'));
+  });
+
+  // A plist naming a plugin checkout that no longer exists fires every 90
+  // minutes into a log nobody reads.
+  function installAgent(s, label, body) {
+    const agents = path.join(s.home, 'Library', 'LaunchAgents');
+    fs.mkdirSync(agents, { recursive: true });
+    const file = path.join(agents, `${label}.plist`);
+    fs.writeFileSync(file, body);
+    return file;
+  }
+
+  const GONE = '<plist><string>/gone/simple-task-manager/scripts/autopilot.mjs</string></plist>\n';
+
+  test('doctor flags a schedule left behind by another plugin checkout', () => {
+    const s = scenario({});
+    installAgent(s, `com.simple-task-manager.autopilot.${projectSlug(fs.realpathSync(s.repo))}`, GONE);
+
+    const result = s.ap('doctor', '--json');
+    const drift = JSON.parse(result.stdout).checks.find((c) => c.name === 'launchd schedule');
+    assert.ok(drift, 'doctor looks for an installed schedule');
+    assert.equal(drift.ok, false);
+    assert.match(drift.detail, /re-run install-launchd/);
+    assert.equal(result.code, EXIT.preflight);
+    s.cleanup();
+  });
+
+  test('a pre-digest schedule is claimed only when it names this project', () => {
+    const s = scenario({});
+    const repo = fs.realpathSync(s.repo);
+    const legacy = `com.simple-task-manager.autopilot.${path.basename(repo)}`;
+
+    // Same old-style label, but it belongs to another checkout that happens to
+    // share the basename. Touching it would uninstall the neighbour's schedule.
+    installAgent(s, legacy, `${GONE}<string>WorkingDirectory /elsewhere/${path.basename(repo)}</string>\n`);
+    assert.equal(s.ap('doctor', '--json').code, EXIT.ok);
+
+    installAgent(s, legacy, `${GONE}<string>WorkingDirectory ${repo}</string>\n`);
+    const claimed = JSON.parse(s.ap('doctor', '--json').stdout).checks.find(
+      (c) => c.name === 'launchd schedule',
+    );
+    assert.ok(claimed);
+    assert.equal(claimed.ok, false);
+    s.cleanup();
   });
 });
 

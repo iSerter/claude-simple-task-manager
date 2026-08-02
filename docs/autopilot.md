@@ -52,6 +52,7 @@ Node, and the model is only ever spawned when there is real work.
   "dailyBudgetUsd": 15,           // checked before spawning anything
   "timeoutSeconds": 1800,         // per task
   "branch": null,                 // null = whatever is checked out
+  "tasksDir": "tasks",            // must be inside the repo — it gets committed
   "setup": "npm ci",              // run once per worktree, before Claude starts
   "link": ["node_modules", ".env"], // symlinked in from your checkout
 
@@ -62,6 +63,11 @@ Node, and the model is only ever spawned when there is real work.
   "sessionContext": true          // false silences the SessionStart queue line
 }
 ```
+
+`tasksDir` (and `--dir`) must resolve inside the repository: the queue is committed with the work and
+handed to `git add`, and every run reads the document from the worktree copy. An absolute path
+pointing at the queue is fine — it is normalized to a repo-relative one — but anything outside the
+checkout fails preflight rather than pointing the runner at a directory `git` cannot see.
 
 An unknown key, a JSON syntax error, or a top-level array all fail preflight rather than falling
 back to defaults. Silently ignoring a typo means the wrong model and no `setup`, which is exactly
@@ -161,6 +167,16 @@ LaunchAgent runs inside your user session.
 `--uninstall` removes it. Logs land in `.autopilot/launchd.log`. A laptop asleep at the fire time runs
 once on wake, not once per missed interval.
 
+The agent's label is `com.simple-task-manager.autopilot.<basename>-<digest of the full path>`. The
+digest is there because one plugin install serves every repo on the machine and basenames repeat:
+`~/work/api` and `~/side/api` used to claim the same label, so scheduling the second silently booted
+the first out. Installs made before that change are found and replaced on the next `install-launchd`,
+and removed by `--uninstall`, so there is nothing to clean up by hand.
+
+The plist names the plugin checkout that installed it — `${CLAUDE_PLUGIN_ROOT}` does not exist
+outside a Claude session — so reinstalling the plugin somewhere else leaves the agent firing a script
+that is gone. `doctor` checks for that and tells you to re-run the install.
+
 On Linux:
 
 ```sh
@@ -169,8 +185,9 @@ node /path/to/simple-task-manager/scripts/autopilot.mjs install-systemd --interv
 ```
 
 A **user** timer, not a system one, for the same reason: Claude Code's stored credentials live in
-your session. `--uninstall` removes it, `journalctl --user -u simple-task-manager-autopilot-<project>`
-has the logs, and `loginctl enable-linger $USER` is needed if it should run while you are logged out.
+your session. The unit is named the same way as the LaunchAgent above, basename plus a digest of the
+project path. `--uninstall` removes it (including a pre-digest unit for the same project),
+`journalctl --user -u simple-task-manager-autopilot-<project>` has the logs, and `loginctl enable-linger $USER` is needed if it should run while you are logged out.
 `Persistent=true` means a machine asleep at the fire time runs once on wake.
 
 Windows is unsupported — Acceptance commands and `setup` run through `/bin/sh`. WSL works.

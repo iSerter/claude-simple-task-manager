@@ -12,6 +12,7 @@ import path from 'node:path';
 
 import {
   makeRepo,
+  mktemp,
   rm,
   run,
   tasks,
@@ -658,6 +659,68 @@ describe('--dir and SIMPLE_TASKS_DIR', () => {
     assert.ok(fs.existsSync(path.join(dir, 'other')));
     assert.ok(!fs.existsSync(path.join(dir, 'work')));
     rm(dir);
+  });
+});
+
+// The plugin is installed once and used from many repos, and a session is not
+// always started at the top of one. Resolving the queue against the cwd alone
+// meant `new` in packages/api quietly wrote to a second queue nobody reads —
+// while autopilot, which anchors on the repository root, kept working the first.
+describe('running from a subdirectory', () => {
+  function subdir(repo, ...parts) {
+    const dir = path.join(repo, ...parts);
+    fs.mkdirSync(dir, { recursive: true });
+    return dir;
+  }
+
+  test('writes to the queue at the repository root, not a second one', () => {
+    const repo = fresh();
+    const sub = subdir(repo, 'packages', 'api');
+
+    tasks(sub, 'new', '--title', 'From a package');
+
+    assert.ok(fs.existsSync(path.join(repo, 'tasks', '01-from-a-package.md')));
+    assert.ok(!fs.existsSync(path.join(sub, 'tasks')), 'no second queue under the package');
+    assert.equal(json(tasks(sub, 'list', '--json')).tasks.length, 1);
+    assert.equal(json(tasks(sub, 'next', '--json')).task.id, '01-from-a-package');
+    rm(repo);
+  });
+
+  test('a package with a queue of its own keeps using it', () => {
+    const repo = fresh();
+    const sub = subdir(repo, 'packages', 'api');
+    tasks(sub, 'init');
+
+    tasks(sub, 'new', '--title', 'Package work');
+
+    assert.ok(fs.existsSync(path.join(sub, 'tasks', '01-package-work.md')));
+    assert.equal(json(tasks(repo, 'list', '--json')).tasks.length, 0, 'the root queue is untouched');
+    rm(repo);
+  });
+
+  test('an explicit --dir still creates the queue where you asked', () => {
+    const repo = fresh();
+    const sub = subdir(repo, 'packages', 'api');
+
+    tasks(sub, 'init', '--dir', 'work');
+
+    assert.ok(fs.existsSync(path.join(sub, 'work')));
+    assert.ok(!fs.existsSync(path.join(repo, 'work')));
+    rm(repo);
+  });
+
+  test('CLAUDE_PROJECT_DIR anchors it where there is no git repository', () => {
+    const root = mktemp();
+    run(process.execPath, [TASKS_CLI, 'init'], { cwd: root });
+    const sub = path.join(root, 'nested');
+    fs.mkdirSync(sub);
+
+    const env = { CLAUDE_PROJECT_DIR: root };
+    run(process.execPath, [TASKS_CLI, 'new', '--title', 'Anchored'], { cwd: sub, env });
+
+    assert.ok(fs.existsSync(path.join(root, 'tasks', '01-anchored.md')));
+    assert.ok(!fs.existsSync(path.join(sub, 'tasks')));
+    rm(root);
   });
 });
 
