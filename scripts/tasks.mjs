@@ -34,7 +34,14 @@ const BOOLEAN_FLAGS = new Set([
   'include-cancelled',
   'quiet',
   'help',
+  'force',
 ]);
+
+// How long a `<dir>/.lock` may exist before another process reclaims it. Long
+// enough that no honest command is still holding it, short enough that a
+// crashed run does not wedge the queue for a human.
+const LOCK_STALE_MS = 30_000;
+const LOCK_WAIT_MS = 5_000;
 
 const HELP = `simple-task-manager — markdown task queue
 
@@ -44,9 +51,12 @@ commands:
   init                                  create <dir>/, <dir>/archive/ and an empty index
   sync                                  rebuild index.json from the task documents
   list [--status s] [--all]             list tasks (archived hidden unless --all)
-  next                                  the task to work on next (exit 3 if none)
+  next [--skip id,id]                   the task to work on next (exit 3 if none)
+                                          --skip excludes those ids from selection only;
+                                          dependencies are still judged on real status
   new --title "..." [--priority P1]     create the next numbered task document
-      [--tags a,b] [--depends-on id,id]
+      [--tags a,b] [--depends-on id,id]   (--force to allow a not-yet-written dependency)
+      [--status pending]
   set <id|number> <status>              set status in the document and the index
   clear [--include-cancelled]           archive finished documents to <dir>/archive/
         [--delete] [--dry-run]            (--delete drops the document and its index entry)
@@ -119,6 +129,107 @@ function toList(value) {
     .filter(Boolean);
 }
 
+// Every write in this file goes through here. A task queue is edited by an
+// interactive session, a scheduler and a human, sometimes within seconds of
+// each other; a process killed mid-write must not leave a half-written index
+// or a truncated task document behind. Rename is atomic within a filesystem,
+// and the temp file is deliberately a sibling so it always is one.
+function writeFileAtomic(file, text) {
+  const tmp = `${file}.${process.pid}.tmp`;
+  try {
+    fs.writeFileSync(tmp, text);
+    fs.renameSync(tmp, file);
+  } catch (err) {
+    try {
+      fs.rmSync(tmp, { force: true });
+    } catch {
+      /* the original error is the one worth reporting */
+    }
+    throw err;
+  }
+}
+
+// ------------------------------------------------------------------- locking
+//
+// Serializes the read-modify-write that every command performs. mkdir is
+// atomic on every platform we support, which is the whole reason it is the
+// lock rather than a pidfile.
+//
+// Failing to take the lock is never fatal: a queue that cannot be edited is a
+// worse outcome than a rare interleaved write, and this plugin is meant to run
+// unattended in repos nobody is watching.
+
+function lockPath(dir) {
+  return path.join(dir, '.lock');
+}
+
+function acquireLock(dir) {
+  if (!fs.existsSync(dir)) return null;
+  const file = lockPath(dir);
+  const deadline = Date.now() + LOCK_WAIT_MS;
+  for (;;) {
+    try {
+      fs.mkdirSync(file);
+      return file;
+    } catch (err) {
+      if (err.code !== 'EEXIST') return null;
+      let age = 0;
+      try {
+        age = Date.now() - fs.statSync(file).mtimeMs;
+      } catch {
+        continue; // it vanished under us; try again
+      }
+      if (age > LOCK_STALE_MS) {
+        try {
+          fs.rmSync(file, { recursive: true, force: true });
+        } catch {
+          /* someone else got there first */
+        }
+        continue;
+      }
+      if (Date.now() >= deadline) {
+        process.stderr.write(
+          `warning: ${path.relative(process.cwd(), file) || file} is held by another process; ` +
+            `proceeding anyway\n`,
+        );
+        return null;
+      }
+      // Busy-wait deliberately: Atomics.wait is the only synchronous sleep
+      // available, and the whole script is synchronous by design.
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+    }
+  }
+}
+
+let HELD_LOCK = null;
+
+function releaseLock() {
+  if (!HELD_LOCK) return;
+  try {
+    fs.rmSync(HELD_LOCK, { recursive: true, force: true });
+  } catch {
+    /* best effort */
+  }
+  HELD_LOCK = null;
+}
+
+// Commands signal their result with process.exit — `next` exits 3, `validate`
+// exits 2, `fail` exits 1 — and process.exit does not run `finally`. The exit
+// hook is therefore the only release path that actually covers every command.
+process.on('exit', releaseLock);
+for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
+  process.on(signal, () => process.exit(130));
+}
+
+function withLock(dir, fn) {
+  HELD_LOCK = acquireLock(dir);
+  try {
+    return fn();
+  } finally {
+    releaseLock();
+  }
+}
+
 // ------------------------------------------------------------ frontmatter io
 //
 // A deliberately small YAML subset: flat `key: scalar`, inline `[a, b]` lists,
@@ -133,7 +244,13 @@ function parseScalar(raw) {
   if (s.length >= 2 && s.startsWith("'") && s.endsWith("'")) {
     return s.slice(1, -1).replace(/''/g, "'");
   }
-  s = s.replace(/\s+#.*$/, '').trim();
+  // A comment must be ` # ` — whitespace on *both* sides of the hash. Strict
+  // YAML only requires whitespace before it, but that reading silently eats
+  // the rest of `title: Fix the #1 bug`, and sync would then write the
+  // truncation back over the user's document. Losing a title is far worse than
+  // failing to strip an unusual comment, and `# ` still covers every comment
+  // this project's own documentation writes.
+  s = s.replace(/\s+#(\s.*)?$/, '').trim();
   if (s === '' || s === 'null' || s === '~') return null;
   if (s === 'true') return true;
   if (s === 'false') return false;
@@ -224,7 +341,7 @@ function stringifyFrontmatter(meta, extras = {}) {
 
 function writeDocument(file, meta, extras, body) {
   const text = `${stringifyFrontmatter(meta, extras)}\n\n${body.replace(/^\n+/, '')}`;
-  fs.writeFileSync(file, text.endsWith('\n') ? text : `${text}\n`);
+  writeFileAtomic(file, text.endsWith('\n') ? text : `${text}\n`);
 }
 
 // ------------------------------------------------------------------ scanning
@@ -242,19 +359,42 @@ function archiveDir(dir) {
   return path.join(dir, 'archive');
 }
 
+// The index is derived, so a corrupt one is a rebuild rather than an error.
+// Dying here would take out every command in the repo — including the `sync`
+// that would have fixed it — over a file the documents can regenerate.
 function readIndex(dir) {
   const file = indexPath(dir);
   if (!fs.existsSync(file)) return { version: INDEX_VERSION, tasks: [] };
   try {
     const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (!parsed || typeof parsed !== 'object') throw new Error('not an object');
     if (!Array.isArray(parsed.tasks)) parsed.tasks = [];
     return parsed;
   } catch (err) {
-    fail(`${file} is not valid JSON (${err.message}). Delete it and re-run sync to rebuild.`);
+    process.stderr.write(
+      `warning: ${path.relative(process.cwd(), file) || file} is unreadable (${err.message}) — ` +
+        `rebuilding it from the task documents\n`,
+    );
+    return { version: INDEX_VERSION, tasks: [], corrupt: true };
   }
 }
 
-function writeIndex(dir, tasks) {
+// Everything except the timestamp. Two indexes with the same fingerprint
+// describe the same queue, so rewriting the file would change nothing a reader
+// cares about.
+function indexFingerprint(index) {
+  const { generatedAt, corrupt, ...rest } = index;
+  return JSON.stringify(rest);
+}
+
+// Only writes when the derived queue actually changed.
+//
+// The alternative — stamping `generatedAt` on every run — meant that asking a
+// read-only question (`list`, `next`) left a modified index.json in the user's
+// tree. That produced git noise on every query, and it made `merge --ff-only`
+// fail for every autopilot task, which is the failure that ends an unattended
+// night with nothing merged.
+function writeIndex(dir, tasks, known) {
   const counts = Object.fromEntries(STATUSES.map((s) => [s, 0]));
   for (const task of tasks) counts[task.status] = (counts[task.status] || 0) + 1;
   const index = {
@@ -263,7 +403,15 @@ function writeIndex(dir, tasks) {
     counts: { ...counts, archived: tasks.filter((t) => t.archived).length, total: tasks.length },
     tasks,
   };
-  fs.writeFileSync(indexPath(dir), `${JSON.stringify(index, null, 2)}\n`);
+
+  // `known` is the index the caller already read; re-reading it here would
+  // report a corrupt file twice for one command.
+  const previous = known || readIndex(dir);
+  if (!previous.corrupt && fs.existsSync(indexPath(dir))) {
+    if (indexFingerprint(previous) === indexFingerprint(index)) return previous;
+  }
+
+  writeFileAtomic(indexPath(dir), `${JSON.stringify(index, null, 2)}\n`);
   return index;
 }
 
@@ -303,6 +451,17 @@ function firstHeading(body) {
   return match ? match[1].trim() : null;
 }
 
+function fileDate(file) {
+  try {
+    const stat = fs.statSync(file);
+    const birth = stat.birthtimeMs > 0 ? stat.birthtime : stat.mtime;
+    const date = birth && birth.getTime() > 0 ? birth : new Date();
+    return date.toISOString().slice(0, 10);
+  } catch {
+    return today();
+  }
+}
+
 // Normalize a document's frontmatter, writing it back only when it changed.
 // This is how a hand-dropped markdown file gets adopted into the queue.
 function normalizeDocument(doc) {
@@ -320,9 +479,9 @@ function normalizeDocument(doc) {
   const priority = PRIORITIES.includes(meta.priority) ? meta.priority : 'P2';
   const tags = toList(meta.tags);
   const dependsOn = toList(meta.dependsOn ?? meta.depends_on ?? meta['depends-on']);
-  const created =
-    (meta.created && String(meta.created).trim()) ||
-    fs.statSync(doc.full).birthtime.toISOString().slice(0, 10);
+  // birthtime is 0 on filesystems that do not record it, which would date every
+  // adopted document to 1970. mtime is always real, and today is always sane.
+  const created = (meta.created && String(meta.created).trim()) || fileDate(doc.full);
 
   const next = { id: doc.id, title, status, priority, tags, dependsOn, created };
   const extras = {};
@@ -335,7 +494,7 @@ function normalizeDocument(doc) {
   const rewritten = `${stringifyFrontmatter(next, extras)}\n\n${body.replace(/^\n+/, '')}`;
   const normalized = rewritten.endsWith('\n') ? rewritten : `${rewritten}\n`;
   const changed = normalized !== text;
-  if (changed) fs.writeFileSync(doc.full, normalized);
+  if (changed) writeFileAtomic(doc.full, normalized);
 
   return { ...doc, ...next, adopted: data === null, normalized: changed };
 }
@@ -396,12 +555,35 @@ function sync(dir) {
   const present = new Set(tasks.map((t) => t.id));
   const removed = previous.tasks.filter((t) => !present.has(t.id));
 
-  const index = writeIndex(dir, tasks);
-  return { index, tasks, added, updated, removed, adopted, ignored };
+  const index = writeIndex(dir, tasks, previous);
+  return {
+    index,
+    tasks,
+    added,
+    updated,
+    removed,
+    adopted,
+    ignored,
+    corrupt: Boolean(previous.corrupt),
+    previousVersion: previous.version,
+  };
 }
 
 // ------------------------------------------------------------------ ordering
 
+// Dependencies are judged on real status only — never on whether the caller
+// asked to skip the dependency.
+//
+// `--skip` means "do not hand me this task again", not "pretend it failed". A
+// loop skips every task it has already attempted, including the ones that
+// completed and landed; letting skip mark those unsatisfied would make a
+// dependent task unreachable for the rest of the session, so a queue with any
+// dependsOn edge could never be drained in one run.
+//
+// Real status already answers the question correctly in every case: a task that
+// completed reads as satisfied, and one that blocked, errored, or finished on a
+// branch that did not land is still pending or blocked in the checkout, so its
+// dependants correctly stay out of reach.
 function dependenciesSatisfied(task, byId) {
   return task.dependsOn.every((dep) => {
     const target = byId.get(dep);
@@ -412,10 +594,15 @@ function dependenciesSatisfied(task, byId) {
 // Priority first, then document number. In-progress work outranks everything
 // so a resumed session picks up where it left off rather than starting a
 // second task in parallel.
-function pickNext(tasks) {
+//
+// `skip` is how an unattended loop asks "what is next, given that I have
+// already tried these and they did not land". Keeping it here rather than in
+// the caller means there is exactly one implementation of the queue order.
+function pickNext(tasks, skip = new Set()) {
   const byId = new Map(tasks.map((t) => [t.id, t]));
   const eligible = tasks
     .filter((t) => !t.archived && (t.status === 'pending' || t.status === 'in_progress'))
+    .filter((t) => !skip.has(t.id))
     .filter((t) => dependenciesSatisfied(t, byId));
 
   eligible.sort((a, b) => {
@@ -544,12 +731,15 @@ function cmdList(flags) {
 function cmdNext(flags) {
   const dir = resolveDir(flags);
   const { tasks } = sync(dir);
-  const task = pickNext(tasks);
+  const skip = new Set(toList(flags.skip));
+  const task = pickNext(tasks, skip);
   if (!task) {
-    const open = tasks.filter((t) => !t.archived && !SATISFIED.has(t.status));
+    const open = tasks.filter((t) => !t.archived && !SATISFIED.has(t.status) && !skip.has(t.id));
     const reason = open.length
       ? `${open.length} open task(s), but every one is blocked or waiting on an unfinished dependency`
-      : 'no open tasks';
+      : skip.size
+        ? 'no open tasks beyond the ones already attempted'
+        : 'no open tasks';
     if (flags.json) {
       process.stdout.write(`${JSON.stringify({ task: null, reason }, null, 2)}\n`);
     } else {
@@ -580,6 +770,27 @@ function cmdNew(flags, positional) {
   if (!STATUSES.includes(status)) fail(`unknown status "${status}"`);
 
   const { documents } = scanDocuments(dir);
+
+  // An id that does not exist is never satisfied, so `next` will refuse to hand
+  // this task out — forever, silently. An unattended loop reads that as a
+  // drained queue and exits 0, which looks exactly like a clean night.
+  const dependsOn = toList(flags['depends-on'] ?? flags.dependsOn);
+  if (!flags.force) {
+    const known = new Set(documents.map((doc) => doc.id));
+    const unknown = dependsOn.filter((dep) => !known.has(dep));
+    if (unknown.length) {
+      const near = [...known].filter((id) =>
+        unknown.some((dep) => id.includes(dep) || dep.includes(id)),
+      );
+      fail(
+        `unknown dependency: ${unknown.join(', ')}\n` +
+          (near.length ? `  did you mean: ${near.join(', ')}\n` : '') +
+          `  a task waiting on an id that does not exist is never eligible.\n` +
+          `  pass --force if the dependency is a task you are about to write.`,
+      );
+    }
+  }
+
   const highest = documents.reduce((max, doc) => Math.max(max, doc.number), 0);
   const number = highest + 1;
   const id = `${String(number).padStart(2, '0')}-${slugify(title)}`;
@@ -597,7 +808,7 @@ function cmdNew(flags, positional) {
       status,
       priority,
       tags: toList(flags.tags),
-      dependsOn: toList(flags['depends-on'] ?? flags.dependsOn),
+      dependsOn,
       created: today(),
     },
     {},
@@ -724,7 +935,6 @@ function findCycles(tasks) {
 
 function cmdValidate(flags) {
   const dir = resolveDir(flags);
-  const before = readIndex(dir);
   const result = sync(dir);
   const { tasks, ignored, removed } = result;
   const problems = [];
@@ -751,8 +961,11 @@ function cmdValidate(flags) {
   }
   for (const cycle of findCycles(tasks)) problems.push(`dependency cycle: ${cycle}`);
 
-  const staleIndex = before.version && before.version !== INDEX_VERSION;
-  if (staleIndex) problems.push(`index.json is version ${before.version}, expected ${INDEX_VERSION}`);
+  if (result.corrupt) problems.push('index.json was unreadable and has been rebuilt');
+  const previousVersion = result.previousVersion;
+  if (previousVersion && previousVersion !== INDEX_VERSION) {
+    problems.push(`index.json is version ${previousVersion}, expected ${INDEX_VERSION}`);
+  }
 
   out(
     flags,
@@ -786,4 +999,8 @@ const commands = {
 };
 
 if (!commands[command]) fail(`unknown command "${command}"\n\n${HELP}`);
-commands[command]();
+
+// Every command is a read-modify-write over the same documents and index, so
+// they all run under the directory lock — including the read-only ones, which
+// still re-derive the index on the way through.
+withLock(resolveDir(flags), commands[command]);

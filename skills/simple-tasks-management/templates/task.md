@@ -38,10 +38,18 @@ the task genuinely touches nothing that exists yet.}
 
 ## Acceptance
 
-{How anyone — including an agent with no memory of this conversation — confirms it is done.}
+{How anyone — including an agent with no memory of this conversation — confirms it is done. This
+section is a gate, not a description: the runner executes the command below and refuses to land the
+work unless it exits 0.}
 
 - {Assertion → expected result}
 - {The negative case → expected result}
+
+{One command, exits 0 only when this task is actually done. A command that merely proves the code
+compiles or that the suite still runs is not acceptance — it would pass before the work started.
+Prefer a test that fails today: `npm test -- test/auth.test.js`, `pytest tests/test_login.py -q`,
+`curl -fsS localhost:3000/health`. If nothing runnable can prove this task, say so in Notes — the
+work will land unverified.}
 
 ```sh
 {the exact command to run, e.g. npm test -- path/to/test}

@@ -8,8 +8,9 @@ result onto your branch. It is built to be fired by a scheduler while you are aw
 node /path/to/simple-task-manager/scripts/autopilot.mjs run
 ```
 
-The design decisions behind it — and the measurements they rest on — are in
-[tasks-implementation-on-autopilot.md](tasks-implementation-on-autopilot.md).
+The design decisions behind it — and the measurements they rest on, including the probe results
+that justify running under `--dangerously-skip-permissions` — are in
+[design/autopilot-rationale.md](design/autopilot-rationale.md).
 
 ## What a run does
 
@@ -17,8 +18,9 @@ The design decisions behind it — and the measurements they rest on — are in
 preflight → lock → budget → pick → worktree → setup → claude → verify → commit → land → cleanup
 ```
 
-1. **Picks** the next eligible task with `tasks.mjs next`, run against a throwaway copy of `tasks/` so
-   asking the question never dirties your checkout.
+1. **Picks** the next eligible task with `tasks.mjs next`. Reading the queue never writes to it —
+   `index.json` is rewritten only when the derived queue actually changed — so asking the question
+   leaves your checkout clean.
 2. **Creates a worktree** at `.autopilot/wt/<task-id>` on a new `autopilot/<task-id>` branch, cut from
    the tip of your current branch.
 3. **Runs Claude** there with `--dangerously-skip-permissions`, a tool allowlist, and deny rules. The
@@ -55,9 +57,15 @@ Node, and the model is only ever spawned when there is real work.
 
   "maxFailures": 3,               // loop: stop after n not-completed in a row
   "sessionBudgetUsd": 0,          // loop: 0 = uncapped
-  "caffeinate": true              // loop: false to never hold a power assertion
+  "caffeinate": true,             // loop: false to never hold a power assertion
+
+  "sessionContext": true          // false silences the SessionStart queue line
 }
 ```
+
+An unknown key, a JSON syntax error, or a top-level array all fail preflight rather than falling
+back to defaults. Silently ignoring a typo means the wrong model and no `setup`, which is exactly
+the shape of a night where every task blocks for reasons unrelated to the tasks.
 
 **`setup` and `link` are the ones that matter.** A fresh worktree is a clean checkout: no
 `node_modules`, no `.env`, no build cache. If your Acceptance command needs any of that, the task will
@@ -77,6 +85,7 @@ symlinking `node_modules` usually makes `setup` unnecessary. A zero-dependency p
 | `digest` | Rewrite and print `.autopilot/DIGEST.md` |
 | `doctor [--probe]` | Preflight checks; `--probe` re-verifies the guardrails for ~$0.04 |
 | `install-launchd` | Schedule it (macOS) |
+| `install-systemd` | Schedule it (Linux) |
 
 Useful `run` flags: `--id <id>`, `--dry-run`, `--max-tasks <n>`, `--model <alias>`, `--branch <name>`,
 `--keep-worktree`, `--in-place`, `--verbose`.
@@ -123,6 +132,12 @@ never hands out the same task twice, so the session is guaranteed to terminate. 
 standing `autopilot/*` branch are skipped for the same reason: merge or delete the branch to put them
 back in the queue.
 
+It does this with `tasks.mjs next --skip <ids>`, which excludes those ids **from selection only**.
+Dependencies are still judged on real status, so a task whose dependency completed and landed earlier
+in the same session becomes eligible as normal — a queue with `dependsOn` edges drains in one run.
+A dependency that did *not* land is still `pending` or `blocked` in the checkout, so its dependants
+correctly stay out of reach.
+
 `--max-tasks` defaults to unlimited here and **ignores** the `maxTasks` config key, which exists to
 keep `run` at one task per fire. The concern behind that default — task N+1 written against
 assumptions task N invalidated — has not gone away; `loop` manages it the same way the scheduler does,
@@ -146,7 +161,19 @@ LaunchAgent runs inside your user session.
 `--uninstall` removes it. Logs land in `.autopilot/launchd.log`. A laptop asleep at the fire time runs
 once on wake, not once per missed interval.
 
-On Linux, run the same command from a systemd timer or cron with an explicit `PATH`.
+On Linux:
+
+```sh
+cd /path/to/your/project
+node /path/to/simple-task-manager/scripts/autopilot.mjs install-systemd --interval 5400
+```
+
+A **user** timer, not a system one, for the same reason: Claude Code's stored credentials live in
+your session. `--uninstall` removes it, `journalctl --user -u simple-task-manager-autopilot-<project>`
+has the logs, and `loginctl enable-linger $USER` is needed if it should run while you are logged out.
+`Persistent=true` means a machine asleep at the fire time runs once on wake.
+
+Windows is unsupported — Acceptance commands and `setup` run through `/bin/sh`. WSL works.
 
 ## When you get back
 

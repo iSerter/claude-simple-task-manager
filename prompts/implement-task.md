@@ -15,14 +15,19 @@ Implement `{{taskPath}}` — {{taskId}}: {{taskTitle}}.
    the file it names is gone, the approach was superseded — do not implement it. Append what you
    found to the Notes section and stop there. A wrong task implemented faithfully is worse than one
    left undone.
-3. Work through the Steps. Where the task's phrasing and the surrounding code's conventions
+3. **Run the Acceptance command now, before implementing anything.** You need to know two things:
+   that it runs at all in this environment, and that it currently fails. If it errors for a reason
+   unrelated to the task — a missing dependency, no build, a tool that is not installed — say so in
+   Notes and stop: that is a blocked task, and finding out now costs a minute instead of an hour. If
+   it already passes, the work may already be done; check before doing it again.
+4. Work through the Steps. Where the task's phrasing and the surrounding code's conventions
    conflict, follow the code: the task was written earlier and with less context than you have now.
-4. Run the command in the task's Acceptance section and read its real output. If it fails, fix the
-   work — not the acceptance criteria.
-5. Append to the Notes section what a reviewer would want and cannot see in the diff: what you
+5. Run the Acceptance command again and read its real output. If it fails, fix the work — not the
+   acceptance criteria. Never edit the Acceptance section to make it pass.
+6. Append to the Notes section what a reviewer would want and cannot see in the diff: what you
    decided and why, anything you deliberately left out, and anything you found that is worth its own
    task later.
-6. Stay inside this task. Do not change any other task's status, do not expand the scope, and do not
+7. Stay inside this task. Do not change any other task's status, do not expand the scope, and do not
    fix unrelated things you notice along the way — write those into Notes instead.
 
 Do not commit and do not push. Task status and commits are the runner's job, not yours; a status you

@@ -58,6 +58,9 @@ const DEFAULTS = {
   maxFailures: 3,
   sessionBudgetUsd: 0,
   caffeinate: true,
+  // Not autopilot's, but this is the project's one config file: false silences
+  // the SessionStart hook for this repo.
+  sessionContext: true,
   branch: null,
   tasksDir: null,
   setup: null,
@@ -94,7 +97,8 @@ commands:
   report [--all]           recent runs: outcome, turns, cost, verification
   digest                   rewrite and print ${STATE_DIRNAME}/DIGEST.md
   doctor [--probe]         preflight checks (--probe also re-verifies guardrails)
-  install-launchd          schedule it (--interval 5400, --uninstall)
+  install-launchd          schedule it on macOS (--interval 5400, --uninstall)
+  install-systemd          schedule it on Linux (--interval 5400, --uninstall)
   audit-hook               PreToolUse hook entry point (used internally)
 
 run options:
@@ -227,7 +231,7 @@ function node(args, options = {}) {
 
 // The CLI prints one JSON object, but a stray warning line ahead of it should
 // not sink the whole run.
-function parseJsonLoose(text) {
+export function parseJsonLoose(text) {
   const trimmed = text.trim();
   if (!trimmed) return null;
   try {
@@ -258,18 +262,56 @@ function readJson(file, fallback) {
   }
 }
 
+// Written through a sibling temp file and a rename: a loop is killed mid-write
+// often enough (Ctrl-C, a sleeping laptop, `launchctl bootout`) that a
+// truncated ledger or run record is a real outcome, not a theoretical one.
 function writeJson(file, value) {
   ensureDir(path.dirname(file));
-  fs.writeFileSync(file, `${JSON.stringify(value, null, 2)}\n`);
+  const text = `${JSON.stringify(value, null, 2)}\n`;
+  const tmp = `${file}.${process.pid}.tmp`;
+  try {
+    fs.writeFileSync(tmp, text);
+    fs.renameSync(tmp, file);
+  } catch (err) {
+    try {
+      fs.rmSync(tmp, { force: true });
+    } catch {
+      /* the original error is the one worth reporting */
+    }
+    throw err;
+  }
 }
 
 // ----------------------------------------------------------------- context
 
+// A typo in the config must not be survivable by falling back to defaults.
+// Silently ignoring a malformed file means the wrong model, the wrong budget,
+// and no `setup` — which is exactly the shape of a night where every task
+// blocks for reasons that have nothing to do with the tasks.
 function loadConfig(repoRoot) {
   const file = path.join(repoRoot, CONFIG_NAME);
-  const raw = readJson(file, {});
-  if (raw === null || typeof raw !== 'object') die(`${CONFIG_NAME} is not a JSON object`);
-  return { ...DEFAULTS, ...raw, configPath: fs.existsSync(file) ? file : null };
+  if (!fs.existsSync(file)) return { ...DEFAULTS, configPath: null };
+
+  let raw;
+  try {
+    raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch (err) {
+    die(`${CONFIG_NAME} is not valid JSON (${err.message})`, EXIT.preflight);
+  }
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+    die(`${CONFIG_NAME} must be a JSON object`, EXIT.preflight);
+  }
+
+  const unknown = Object.keys(raw).filter((key) => !(key in DEFAULTS));
+  if (unknown.length) {
+    die(
+      `${CONFIG_NAME} has unknown key(s): ${unknown.join(', ')}\n` +
+        `  known keys: ${Object.keys(DEFAULTS).join(', ')}`,
+      EXIT.preflight,
+    );
+  }
+
+  return { ...DEFAULTS, ...raw, configPath: file };
 }
 
 function context(flags) {
@@ -418,76 +460,59 @@ function recordSpend(ctx, costUsd) {
 
 // ---------------------------------------------------- reading the task queue
 
-// tasks.mjs rewrites index.json on every command, so asking it a question in
-// the real checkout would dirty the user's tree on every fire — including the
-// empty-queue fires that are supposed to leave no trace. Ask a throwaway copy
-// instead; it is only markdown.
-function withTasksCopy(ctx, fn) {
-  if (!fs.existsSync(ctx.tasksDir)) return fn(null);
-  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'autopilot-tasks-'));
-  try {
-    fs.cpSync(ctx.tasksDir, path.join(temp, ctx.tasksRel), { recursive: true });
-    return fn(temp);
-  } finally {
-    fs.rmSync(temp, { recursive: true, force: true });
-  }
-}
-
+// tasks.mjs only rewrites index.json when the derived queue actually changed,
+// so asking it a question leaves the checkout clean. That is what lets the
+// runner read the real tasks/ directly — an earlier version copied the whole
+// tree to a temp dir before every question, purely to avoid the timestamp
+// churn that made `merge --ff-only` fail for every task.
 function tasksCli(args, cwd, options = {}) {
   return node([TASKS_CLI, ...args], { cwd, ...options });
 }
 
 function pickTask(ctx, id, skip = []) {
-  return withTasksCopy(ctx, (temp) => {
-    if (!temp) return { task: null, drained: true, reason: `${ctx.tasksRel}/ does not exist` };
+  if (!fs.existsSync(ctx.tasksDir)) {
+    return { task: null, drained: true, reason: `${ctx.tasksRel}/ does not exist` };
+  }
 
-    // The copy is a throwaway, so the cheapest way to make `next` ignore a task
-    // is to tell the copy the task is blocked: `blocked` is never eligible, and
-    // it still reads as an *unsatisfied* dependency for anything downstream —
-    // which is what we want, since a task we could not finish must not release
-    // the tasks that were waiting on it. The real tasks/ is untouched.
-    for (const skipId of skip) {
-      const result = tasksCli(['set', skipId, 'blocked', '--dir', ctx.tasksRel, '--json'], temp);
-      if (result.code !== 0) debug(`skip: ${skipId} — ${result.stderr.trim() || 'not in the queue'}`);
-    }
+  if (id) {
+    const result = tasksCli(['list', '--all', '--json', '--dir', ctx.tasksRel], ctx.repoRoot);
+    if (result.code !== 0) return { task: null, reason: result.stderr.trim() || 'list failed' };
+    const tasks = parseJsonLoose(result.stdout)?.tasks || [];
+    const match =
+      tasks.find((t) => t.id === id) ||
+      tasks.find((t) => String(t.number) === String(id)) ||
+      tasks.find((t) => t.id.includes(id));
+    if (!match) return { task: null, reason: `no task matches "${id}"` };
+    return { task: match };
+  }
 
-    if (id) {
-      const result = tasksCli(['list', '--all', '--json', '--dir', ctx.tasksRel], temp);
-      if (result.code !== 0) return { task: null, reason: result.stderr.trim() || 'list failed' };
-      const parsed = parseJsonLoose(result.stdout);
-      const tasks = parsed?.tasks || [];
-      const match =
-        tasks.find((t) => t.id === id) ||
-        tasks.find((t) => String(t.number) === String(id)) ||
-        tasks.find((t) => t.id.includes(id));
-      if (!match) return { task: null, reason: `no task matches "${id}"` };
-      return { task: match };
-    }
+  // `next --skip` asks the queue a hypothetical without writing anything: the
+  // skipped ids are ineligible *and* count as unsatisfied dependencies, since a
+  // task we could not finish must not release the work waiting on it.
+  const args = ['next', '--json', '--dir', ctx.tasksRel];
+  if (skip.length) args.push('--skip', skip.join(','));
+  const result = tasksCli(args, ctx.repoRoot);
 
-    const result = tasksCli(['next', '--json', '--dir', ctx.tasksRel], temp);
-    // `drained` separates "there is no work" from "the queue could not be read".
-    // A loop must exit 0 for the first and 1 for the second.
-    if (result.code === 3) {
-      return {
-        task: null,
-        drained: true,
-        reason: parseJsonLoose(result.stdout)?.reason || 'nothing eligible',
-      };
-    }
-    if (result.code !== 0) {
-      return { task: null, drained: false, reason: result.stderr.trim() || 'next failed' };
-    }
-    return { task: parseJsonLoose(result.stdout)?.task || null };
-  });
+  // `drained` separates "there is no work" from "the queue could not be read".
+  // A loop must exit 0 for the first and 1 for the second.
+  if (result.code === 3) {
+    return {
+      task: null,
+      drained: true,
+      reason: parseJsonLoose(result.stdout)?.reason || 'nothing eligible',
+    };
+  }
+  if (result.code !== 0) {
+    return { task: null, drained: false, reason: result.stderr.trim() || 'next failed' };
+  }
+  return { task: parseJsonLoose(result.stdout)?.task || null };
 }
 
 function queueCounts(ctx) {
-  return withTasksCopy(ctx, (temp) => {
-    if (!temp) return null;
-    const result = tasksCli(['list', '--all', '--json', '--dir', ctx.tasksRel], temp);
-    if (result.code !== 0) return null;
-    return parseJsonLoose(result.stdout)?.counts || null;
-  });
+  if (!fs.existsSync(ctx.tasksDir)) return null;
+  const result = tasksCli(['list', '--all', '--json', '--dir', ctx.tasksRel], ctx.repoRoot);
+  if (result.code !== 0) return null;
+  return parseJsonLoose(result.stdout)?.counts || null;
 }
 
 // ------------------------------------------------------- the task document
@@ -498,7 +523,7 @@ function queueCounts(ctx) {
 // Code is stripped first, and `${VAR}` is excluded, because a written task is
 // full of braces that mean something. Over-matching here would strand real
 // work in `blocked` forever, which is worse than one wasted spawn.
-function templatePlaceholders(text) {
+export function templatePlaceholders(text) {
   const prose = text.replace(/```[\s\S]*?```/g, '').replace(/`[^`\n]*`/g, '');
   const matches = prose.match(/(?<!\$)\{[A-Za-z][^}\n]{12,}\}/g) || [];
   return [...new Set(matches)].slice(0, 3);
@@ -508,11 +533,11 @@ function templatePlaceholders(text) {
 // whole Acceptance block. A real command may well contain braces of its own —
 // shell expansion, an arrow function — so only a command that is *entirely* one
 // brace span counts as unwritten.
-function isPlaceholderCommand(command) {
+export function isPlaceholderCommand(command) {
   return /^\{[^{}]*\}$/.test(command.trim());
 }
 
-function sectionOf(text, heading) {
+export function sectionOf(text, heading) {
   const lines = text.split(/\r?\n/);
   const start = lines.findIndex((line) => new RegExp(`^#{1,6}\\s*${heading}\\b`, 'i').test(line.trim()));
   if (start === -1) return null;
@@ -530,7 +555,7 @@ function sectionOf(text, heading) {
 
 const SHELL_LANGS = new Set(['sh', 'bash', 'shell', 'zsh', 'console', '']);
 
-function extractAcceptance(text) {
+export function extractAcceptance(text) {
   const section = sectionOf(text, 'Acceptance');
   if (!section) return null;
   const lines = section.lines;
@@ -554,7 +579,7 @@ function extractAcceptance(text) {
   return null;
 }
 
-function appendNote(file, text) {
+export function appendNote(file, text) {
   const original = fs.readFileSync(file, 'utf8');
   const entry = `- **autopilot ${now().slice(0, 16).replace('T', ' ')}** — ${text}\n`;
   const section = sectionOf(original, 'Notes');
@@ -567,7 +592,10 @@ function appendNote(file, text) {
     const tail = lines.slice(section.end).join('\n');
     updated = `${head}\n${entry}${tail ? `\n${tail}` : ''}`;
   }
-  fs.writeFileSync(file, updated.endsWith('\n') ? updated : `${updated}\n`);
+  const out = updated.endsWith('\n') ? updated : `${updated}\n`;
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, out);
+  fs.renameSync(tmp, file);
 }
 
 // -------------------------------------------------------------- the prompt
@@ -600,7 +628,7 @@ function buildPrompt(task, taskRelPath, extra = {}) {
   ].join('\n');
 }
 
-function parseSentinel(text) {
+export function parseSentinel(text) {
   if (!text) return { status: 'blocked', reason: 'the run produced no output' };
   const matches = [...String(text).matchAll(new RegExp(`${SENTINEL}\\s*:\\s*(completed|blocked)\\b[\\s—:-]*(.*)`, 'gi'))];
   const last = matches[matches.length - 1];
@@ -1222,7 +1250,7 @@ function maybeCaffeinate(ctx, flags) {
 
 // `--until 07:00` means the next 07:00, whether that is later today or
 // tomorrow morning — which is the only reading that makes sense at midnight.
-function resolveDeadline(flags) {
+export function resolveDeadline(flags) {
   const limits = [];
   if (flags['max-hours'] !== undefined) {
     const hours = num(flags['max-hours'], NaN);
@@ -1256,13 +1284,11 @@ function dirtyTaskDir(ctx) {
 // tonight takes its dependants out of reach with it. Good enough to size the
 // budget warning, which is all it is for.
 function openCount(ctx) {
-  return withTasksCopy(ctx, (temp) => {
-    if (!temp) return 0;
-    const result = tasksCli(['list', '--json', '--dir', ctx.tasksRel], temp);
-    if (result.code !== 0) return 0;
-    const tasks = parseJsonLoose(result.stdout)?.tasks || [];
-    return tasks.filter((t) => t.status === 'pending' || t.status === 'in_progress').length;
-  });
+  if (!fs.existsSync(ctx.tasksDir)) return 0;
+  const result = tasksCli(['list', '--json', '--dir', ctx.tasksRel], ctx.repoRoot);
+  if (result.code !== 0) return 0;
+  const tasks = parseJsonLoose(result.stdout)?.tasks || [];
+  return tasks.filter((t) => t.status === 'pending' || t.status === 'in_progress').length;
 }
 
 function describeQueue(ctx, skipped) {
@@ -1565,10 +1591,9 @@ function cmdLoop(flags) {
     const skip = [...new Set([...attempted, ...standingTaskIds(ctx)])];
     const picked = pickTask(ctx, null, skip);
     if (!picked.task) {
-      // Not picked.reason: it was computed against the copy, where every task
-      // attempted this session was marked blocked to keep it out of `next`.
-      // Reporting that back would call finished work "blocked". Describe the
-      // real queue instead.
+      // Not picked.reason: it was computed with every task attempted this
+      // session skipped, so it describes a hypothetical queue rather than the
+      // real one, and would call finished work "not eligible".
       session.stop = picked.drained
         ? { reason: 'queue drained', code: EXIT.ok, detail: describeQueue(ctx, skip.length) }
         : { reason: 'queue unreadable', code: EXIT.error, detail: picked.reason };
@@ -2062,6 +2087,82 @@ function cmdInstallLaunchd(flags) {
   );
 }
 
+// ----------------------------------------------------------------- systemd
+
+// The Linux half of scheduling. A user timer, not a system one, for the same
+// reason macOS uses a LaunchAgent rather than cron: Claude Code's stored
+// credentials live in the user's session, and a system-level unit cannot see
+// them.
+function cmdInstallSystemd(flags) {
+  if (process.platform === 'win32') die('install-systemd is for Linux; Windows is unsupported');
+  const project = path.resolve(flags.project || process.cwd());
+  const slug = path.basename(project).replace(/[^A-Za-z0-9.-]/g, '-');
+  const unit = `simple-task-manager-autopilot-${slug}`;
+  const unitDir = path.join(os.homedir(), '.config', 'systemd', 'user');
+  const serviceFile = path.join(unitDir, `${unit}.service`);
+  const timerFile = path.join(unitDir, `${unit}.timer`);
+
+  if (flags.uninstall) {
+    run('systemctl', ['--user', 'disable', '--now', `${unit}.timer`]);
+    for (const file of [serviceFile, timerFile]) if (fs.existsSync(file)) fs.rmSync(file);
+    run('systemctl', ['--user', 'daemon-reload']);
+    process.stdout.write(`removed ${unit}\n`);
+    return;
+  }
+
+  const interval = Math.max(60, num(flags.interval, 5400));
+  const stateDir = path.join(project, STATE_DIRNAME);
+  ensureDir(stateDir);
+  ensureDir(unitDir);
+
+  const pathEntries = [...new Set([path.dirname(process.execPath), ...(process.env.PATH || '').split(':')])]
+    .filter(Boolean)
+    .join(':');
+
+  fs.writeFileSync(
+    serviceFile,
+    `[Unit]
+Description=simple-task-manager autopilot (${slug})
+
+[Service]
+Type=oneshot
+WorkingDirectory=${project}
+Environment=PATH=${pathEntries}
+ExecStart=${process.execPath} ${path.join(HERE, 'autopilot.mjs')} run
+`,
+  );
+  fs.writeFileSync(
+    timerFile,
+    `[Unit]
+Description=simple-task-manager autopilot (${slug})
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=${interval}s
+# A machine asleep at the fire time runs once on wake, not once per interval.
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+`,
+  );
+
+  run('systemctl', ['--user', 'daemon-reload']);
+  const enabled = run('systemctl', ['--user', 'enable', '--now', `${unit}.timer`]);
+  if (enabled.code !== 0) {
+    process.stdout.write(
+      `wrote ${serviceFile}\nwrote ${timerFile}\n` +
+        `enable it with: systemctl --user enable --now ${unit}.timer\n` +
+        `(and \`loginctl enable-linger $USER\` if it should run while you are logged out)\n`,
+    );
+    return;
+  }
+  process.stdout.write(
+    `installed ${unit}.timer\n  every ${interval}s in ${project}\n` +
+      `  logs: journalctl --user -u ${unit}.service\n`,
+  );
+}
+
 // --------------------------------------------------------------- audit hook
 
 const HARD_DENY = [
@@ -2103,28 +2204,37 @@ function cmdAuditHook(flags) {
 
 // -------------------------------------------------------------------- main
 
-const [, , command, ...rest] = process.argv;
-const { positional, flags } = parseArgs(rest);
-QUIET = Boolean(flags.quiet);
-VERBOSE = Boolean(flags.verbose);
+// Only dispatch when run as a program. The pure helpers above are exported so
+// the test suite can exercise them directly — importing this file must not
+// start a run.
+const INVOKED_DIRECTLY =
+  process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 
-if (!command || command === 'help' || flags.help) {
-  process.stdout.write(HELP);
-  process.exit(command && command !== 'help' ? EXIT.error : EXIT.ok);
+if (INVOKED_DIRECTLY) {
+  const [, , command, ...rest] = process.argv;
+  const { positional, flags } = parseArgs(rest);
+  QUIET = Boolean(flags.quiet);
+  VERBOSE = Boolean(flags.verbose);
+
+  if (!command || command === 'help' || flags.help) {
+    process.stdout.write(HELP);
+    process.exit(command && command !== 'help' ? EXIT.error : EXIT.ok);
+  }
+
+  const commands = {
+    run: () => cmdRun(flags),
+    loop: () => cmdLoop(flags),
+    pick: () => cmdPick(flags),
+    finish: () => cmdFinish(flags, positional),
+    status: () => cmdStatus(flags),
+    report: () => cmdReport(flags),
+    digest: () => cmdDigest(flags),
+    doctor: () => cmdDoctor(flags),
+    'install-launchd': () => cmdInstallLaunchd(flags),
+    'install-systemd': () => cmdInstallSystemd(flags),
+    'audit-hook': () => cmdAuditHook(flags),
+  };
+
+  if (!commands[command]) die(`unknown command "${command}"\n\n${HELP}`);
+  commands[command]();
 }
-
-const commands = {
-  run: () => cmdRun(flags),
-  loop: () => cmdLoop(flags),
-  pick: () => cmdPick(flags),
-  finish: () => cmdFinish(flags, positional),
-  status: () => cmdStatus(flags),
-  report: () => cmdReport(flags),
-  digest: () => cmdDigest(flags),
-  doctor: () => cmdDoctor(flags),
-  'install-launchd': () => cmdInstallLaunchd(flags),
-  'audit-hook': () => cmdAuditHook(flags),
-};
-
-if (!commands[command]) die(`unknown command "${command}"\n\n${HELP}`);
-commands[command]();

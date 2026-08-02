@@ -7,7 +7,7 @@ them, and lands them on your branch — with nobody at the keyboard.
 > `prompts/implement-task.md`, `commands/autopilot.md`, a rewritten
 > `commands/implement-next-task.md`, and `docs/autopilot.md`. See
 > [What changed during implementation](#what-changed-during-implementation) at the end for the four
-> places reality differed from this plan. The operator guide is [autopilot.md](autopilot.md); this
+> places reality differed from this plan. The operator guide is [autopilot.md](../autopilot.md); this
 > document is the reasoning behind it.
 
 ## Priorities

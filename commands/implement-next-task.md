@@ -56,5 +56,18 @@ Pass `--commit` through to `finish` when the user asked for a commit: it makes o
 the implementation and the `tasks/` changes together. If the current branch is the default branch,
 create a branch first.
 
+### If `finish` reports blocked
+
+Exit code 3 means the Acceptance command failed. Do not paper over it:
+
+1. Show the user the real failing output that `finish` printed.
+2. Say which of the two it is — the implementation is wrong, or the Acceptance command itself is
+   wrong for this environment (a missing dependency, a path that moved). The fix is different.
+3. Offer to fix the implementation and re-run `finish`. **Never edit the Acceptance section to make
+   it pass**, and never run `tasks.mjs set <id> completed` to override it — that is the one action
+   that turns a verified queue into an unverified one.
+4. If it genuinely cannot be finished now, leave it `blocked`: the blocker is already in Notes, and
+   the task returns to the queue with `tasks.mjs set <id> pending` once it is unblocked.
+
 If the work turned up something worth doing later, offer to write it as a new task — do not silently
 expand this one's scope.

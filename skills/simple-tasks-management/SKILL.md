@@ -8,6 +8,27 @@ description: Manage a project's markdown task queue in tasks/ — numbered task 
 A task queue that is just markdown files. `tasks/NN-slug.md` documents hold the work;
 `tasks/index.json` is a derived summary; `tasks/archive/` holds what is finished.
 
+## Start here
+
+| The user wants | Do this |
+|---|---|
+| to write something down for later | `new --title "..."`, then **write the body** — see [Creating a task](#creating-a-task) |
+| to know what to work on next | `next` |
+| the list, or the status of things | `list` (add `--status blocked` or `--all` as asked) |
+| a task marked done, blocked, cancelled | `set <id> <status>` — see [Status transitions](#status-transitions) |
+| documents they added by hand picked up | `sync` |
+| finished tasks tidied away | `clear --dry-run` first, then `clear` |
+| something done *now*, and it is small | just do it — do not write a task for a one-line fix |
+
+Everything runs through one script:
+
+```sh
+node ${CLAUDE_PLUGIN_ROOT}/scripts/tasks.mjs <command> [--dir tasks] [--json]
+```
+
+If `tasks/` does not exist yet, run `init` before anything else. Add `--json` when you need to parse
+the result rather than show it.
+
 ## The contract
 
 **The task document's frontmatter is the source of truth. `index.json` is derived from it.**
@@ -18,28 +39,29 @@ A task queue that is just markdown files. `tasks/NN-slug.md` documents hold the 
 - Everything below the frontmatter is yours to write and edit freely.
 - Deleting `index.json` is safe: `sync` rebuilds it.
 
-## The script
+## The full command reference
 
 Run from the project root. No install step, no dependencies — Node 18+ only.
-
-```sh
-node ${CLAUDE_PLUGIN_ROOT}/scripts/tasks.mjs <command> [--dir tasks] [--json]
-```
 
 | Command | Does |
 |---|---|
 | `init` | Create `tasks/`, `tasks/archive/` and an empty index. Idempotent. |
 | `sync` | Rebuild the index from the documents. Adopts hand-written files, reports drift. |
 | `list [--status pending] [--all]` | Show the queue. `--all` includes archived. |
-| `next` | The task to work on next. Exit code 3 when there is nothing eligible. |
-| `new --title "..." [--priority P1] [--tags a,b] [--depends-on 01-foo]` | Create the next numbered document from the template. |
+| `next [--skip a,b]` | The task to work on next. Exit code 3 when there is nothing eligible. |
+| `new --title "..." [--priority P1] [--tags a,b] [--depends-on 01-foo] [--force]` | Create the next numbered document from the template. |
 | `set <id\|number> <status>` | Change status in the document *and* the index. |
 | `clear [--dry-run] [--include-cancelled] [--delete]` | Archive finished documents. |
 | `validate` | Report drift, duplicate numbers, unknown or circular dependencies. |
 
-Add `--json` to any command when you need to parse the result rather than show it.
-
 `--dir` (or `SIMPLE_TASKS_DIR`) points at a different folder; default is `tasks`.
+
+`new` refuses a `--depends-on` id that does not exist, because a task waiting on a nonexistent id is
+never eligible and would stall silently. Pass `--force` only when the dependency is a task you are
+about to write.
+
+Reading the queue never modifies it: `list`, `next` and `sync` rewrite `index.json` only when the
+derived queue actually changed, so asking a question leaves `git status` clean.
 
 ## Frontmatter fields
 
@@ -54,11 +76,6 @@ dependsOn: [00-set-up-db]    # ids that must finish first
 created: 2026-07-30
 ---
 ```
-
-## Bootstrapping
-
-If `tasks/` does not exist, run `init` before anything else. Do not create the folder or
-`index.json` by hand.
 
 ## Creating a task
 
@@ -116,34 +133,26 @@ history survives. Run `--dry-run` first and show the user what will move.
 index entries disappear with them — git history becomes the only record. Only pass it when the user
 explicitly asks to delete, and say what it costs before you do.
 
-## Autopilot
+## Why the Acceptance section decides everything
 
-`scripts/autopilot.mjs` implements one task per invocation with no human in the loop — headless
-Claude in a disposable git worktree, verified against the task's own Acceptance command, then
-fast-forwarded onto the branch. It is normally driven by a scheduler.
+Tasks in this queue can be implemented unattended: `scripts/autopilot.mjs` runs one in a disposable
+worktree with nobody watching, and **verifies it by running the Acceptance command itself** rather
+than believing the model. Three consequences for how you write a task, all of which apply even if
+the user never runs autopilot:
 
-```sh
-node ${CLAUDE_PLUGIN_ROOT}/scripts/autopilot.mjs status   # or pick, digest, report, run
-node ${CLAUDE_PLUGIN_ROOT}/scripts/autopilot.mjs loop --until 07:30   # the whole queue, unattended
-```
-
-`loop` keeps going until the queue is drained, skipping past blocked tasks instead of stopping. Tell
-the user to run it in their own terminal — it lasts hours.
-
-Two consequences for how you write tasks, both of which matter more here than in an interactive
-session, because there is nobody to ask:
-
-- **A task with no runnable Acceptance command cannot be verified.** Autopilot still lands it, but
-  marks it `model-only` in the digest — on the model's word alone. A real command is what turns the
-  Acceptance section from documentation into a gate.
+- **A task with no runnable Acceptance command cannot be verified.** It still lands, but marked
+  `model-only` — on the model's word alone. A real command is what turns the Acceptance section from
+  documentation into a gate.
 - **A document left full of template placeholders is marked `blocked` without being implemented**, so
   a half-written task quietly stalls instead of producing wrong work.
-- **Under `loop` the cost of a missing Acceptance command compounds.** A task landed on the model's
-  word alone becomes the base of the next task, and the one after that, with nobody checking until
-  morning.
+- **Unattended, the cost of a missing Acceptance command compounds.** A task landed on the model's
+  word becomes the base of the next task, and the one after that, with nobody checking until morning.
 
-`docs/autopilot.md` is the operator guide. Do not set a task's status by hand to "retry" something
-autopilot blocked — read the blocker it appended to Notes, fix that, then `set <id> pending`.
+Do not set a task's status by hand to "retry" something autopilot blocked — read the blocker it
+appended to Notes, fix that, then `set <id> pending`.
+
+For driving the runner itself — `status`, `pick`, `run`, `loop`, budgets, scheduling — use the
+`/simple-task-manager:autopilot` command, and read `docs/autopilot.md` rather than guessing.
 
 ## When not to create a task
 

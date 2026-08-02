@@ -1,0 +1,48 @@
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    # The plugin is installed into repos on both, and the runner shells out to
+    # git and /bin/sh on each.
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        node: [18, 20, 22]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+
+      # The suite drives real git repositories, so git needs an identity even
+      # though every fixture sets its own.
+      - name: Configure git
+        run: |
+          git config --global user.email "ci@example.com"
+          git config --global user.name "CI"
+          git config --global init.defaultBranch main
+
+      # No dependencies, by design — there is nothing to install.
+      - name: Check for dependency creep
+        run: |
+          node -e '
+            const pkg = require("./package.json");
+            const deps = { ...pkg.dependencies, ...pkg.devDependencies };
+            if (Object.keys(deps).length) {
+              console.error("this plugin is zero-dependency:", Object.keys(deps).join(", "));
+              process.exit(1);
+            }
+          '
+
+      - run: npm run lint:plugin
+
+      - run: npm test
