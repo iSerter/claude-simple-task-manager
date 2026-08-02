@@ -357,7 +357,8 @@ asleep at the fire time runs once on wake, not once per missed interval.
 - **A container or full clone per task.** Stronger isolation, but reproducing each project's
   toolchain is a project-specific problem this plugin should not own. A worktree gets most of the
   isolation for a fraction of the setup.
-- **Draining the whole queue per fire.** See `--max-tasks`.
+- **Draining the whole queue per fire.** See `--max-tasks`. Later revisited as an explicit `loop`
+  command rather than a change to `run`'s default — see below.
 - **Auto-rebasing when fast-forward fails.** Unattended conflict resolution produces exactly the mess
   you would come home to.
 - **Two-phase plan-then-implement with auto-approval** (`--permission-mode plan`, then `--resume`).
@@ -464,3 +465,65 @@ Against scratch repositories, spending about $1.10 total:
    change and a safer default for a shared repo.
 4. **`dailyBudgetUsd`.** `15` is a placeholder. Phase 3's ledger will give real numbers within a day
    of running; set it properly then.
+
+## The `loop` command
+
+`run` implements one task per fire and leans on a scheduler for continuity. That makes a ten-task
+queue take fifteen hours of wall clock, and it costs a LaunchAgent to set up. `loop` is the other
+shape: one command, left running, working the queue until it is drained.
+
+`--max-tasks` still defaults to 1 for `run`, and `loop` deliberately **ignores** the `maxTasks`
+config key. The concern that produced that default — task N+1 written against assumptions task N
+invalidated — has not gone away. `loop` manages it the same way the 90-minute interval did, by
+re-deriving `next` from a fresh branch tip after every landing, plus a circuit breaker the scheduler
+never had.
+
+### Termination is structural, not heuristic
+
+The obvious loop is "while `next` returns a task, run it". It does not terminate. Several `runOne`
+paths return with the checkout's copy of the task untouched — worktree creation, `setup`, the claim,
+the Claude spawn and the commit all bail early — and even the ordinary blocked path writes the status
+onto `autopilot/<id>` only, which never reaches the checkout when `land()` refuses the fast-forward.
+In all of those `next` hands back the same task, and the loop re-runs it until morning.
+
+Detecting that is the wrong approach: the list of exit paths would drift the next time `runOne` is
+edited. Instead, ask whether attempting the same task twice in one session is *ever* correct. It is
+not — a setup failure fails the same way immediately, and a task that finished but landed branch-only
+would be redone while `createWorktree` deleted the branch holding the verified result. So `loop`
+attempts each task at most once, and the skip set grows by one every iteration. Termination follows
+from the structure and survives future edits.
+
+Skips are injected by marking the task `blocked` in the throwaway `tasks/` copy that `pickTask`
+already makes, so ordering stays with `pickNext` rather than being reimplemented. Tasks sitting on a
+standing `autopilot/*` branch are skipped the same way, which makes the branch itself the durable
+record: merge or delete it and the task returns to the queue.
+
+### Three defects this surfaced
+
+Building the loop exposed bugs that were survivable at one task per 90 minutes and destructive over a
+night. All three are fixed:
+
+1. **A failed Claude invocation was read as a blocked task.** `invokeClaude` reports `ok: false`, but
+   `runOne` never checked it — so an expired token produced empty output, the sentinel parser read it
+   as `blocked`, and that was committed. Overnight this would mark the entire remaining queue blocked
+   with a nonsense reason. Now a run with no output, no cost and a non-zero exit is a runner error,
+   and `loop` stops immediately if it happens before any task has succeeded.
+2. **`createWorktree` force-deleted unmerged `autopilot/*` branches.** Combined with branch-only
+   landing this was data loss: verified work destroyed on the next pick. It now refuses.
+3. **A dirty `tasks/` makes every fast-forward fail.** `tasks.mjs` rewrites `index.json` on every
+   command, so merely running `list` before starting a session meant nothing would merge all night.
+   `loop` refuses to start, and re-checks between tasks — because the model can cause it mid-session
+   too: the worktree lives inside the checkout, and a model asked to work at "the repo root" has been
+   observed to `cd` into the real tree.
+
+### Also rejected
+
+- **A per-iteration delay.** Nothing needs one. Iterations re-derive `next` in Node and spawn nothing
+  when the queue is empty, so a sleep buys nothing and costs wall clock the power assertion is
+  holding open. The usual reason to sleep — avoid spinning on a fast no-op — is eliminated by the
+  skip set instead.
+- **Retrying a blocked task.** `blocked` is already ineligible, and re-running work that failed its
+  own Acceptance command unattended is how you get a pile to untangle.
+- **Halting on the first task that makes no progress.** Safe, but it defeats the point: one
+  branch-only landing at 23:20 would end the night one task in. Skip forward, and halt only if the
+  skip mechanism itself proves broken.

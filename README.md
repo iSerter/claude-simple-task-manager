@@ -66,9 +66,14 @@ Acceptance command, and fast-forwards the result onto your branch.
 
 ```sh
 cd your-project
-node /path/to/simple-task-manager/scripts/autopilot.mjs run
+node /path/to/simple-task-manager/scripts/autopilot.mjs loop --until 07:30   # the whole queue, overnight
+node /path/to/simple-task-manager/scripts/autopilot.mjs run                  # just the next task
 node /path/to/simple-task-manager/scripts/autopilot.mjs install-launchd --interval 5400
 ```
+
+`loop` is the one to leave running. It works through task after task until the queue is drained,
+skipping past anything that blocks rather than stopping, keeps the Mac awake while it does, and
+prints a summary when it stops. No cron, no LaunchAgent, nothing to uninstall.
 
 Because the work happens in a worktree, your checkout is never the working directory: it runs with
 your uncommitted changes present, and you can keep editing while it goes. A failed attempt is deleted

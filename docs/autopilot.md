@@ -51,7 +51,11 @@ Node, and the model is only ever spawned when there is real work.
   "timeoutSeconds": 1800,         // per task
   "branch": null,                 // null = whatever is checked out
   "setup": "npm ci",              // run once per worktree, before Claude starts
-  "link": ["node_modules", ".env"] // symlinked in from your checkout
+  "link": ["node_modules", ".env"], // symlinked in from your checkout
+
+  "maxFailures": 3,               // loop: stop after n not-completed in a row
+  "sessionBudgetUsd": 0,          // loop: 0 = uncapped
+  "caffeinate": true              // loop: false to never hold a power assertion
 }
 ```
 
@@ -65,6 +69,7 @@ symlinking `node_modules` usually makes `setup` unnecessary. A zero-dependency p
 | Command | Does |
 |---|---|
 | `run` | One task, end to end |
+| `loop` | Task after task until the queue is drained — the overnight command |
 | `pick` | What would run next, and whether it has a runnable Acceptance command. Changes nothing |
 | `finish <id>` | Verify and record work already done in the checkout — the interactive path's other half |
 | `status` | Lock, in-flight worktrees, unmerged branches, queue, today's spend |
@@ -77,7 +82,55 @@ Useful `run` flags: `--id <id>`, `--dry-run`, `--max-tasks <n>`, `--model <alias
 `--keep-worktree`, `--in-place`, `--verbose`.
 
 Exit codes: `0` done **or nothing to do**, `1` runner error, `2` preflight failed, `3` task blocked,
-`4` already running, `5` daily budget exhausted.
+`4` already running, `5` daily budget exhausted, `130` interrupted.
+
+## Draining the queue overnight
+
+```sh
+node /path/to/simple-task-manager/scripts/autopilot.mjs loop --until 07:30
+```
+
+One command, then leave the machine on. `loop` takes tasks one after another until there is nothing
+eligible left, and prints a summary when it stops. No scheduler, no plist, nothing to uninstall.
+
+**A blocked task does not end the night.** It is recorded, its blocker is written to the task's Notes,
+and the loop moves to the next eligible task — which is the whole difference from `run`. What stops it:
+
+| Stops when | Exit |
+|---|---|
+| the queue is drained | `0` |
+| `--max-tasks`, `--until` / `--max-hours`, or `--session-budget-usd` is reached | `0` |
+| the daily budget is exhausted | `5` |
+| `--max-failures` tasks in a row come back not-completed (default 3) | `3` |
+| Claude could not run at all, or the queue could not be read | `1` |
+| Ctrl-C | `130` |
+
+A session that drains the queue with two tasks blocked still exits `0`. Eight of ten implemented and
+merged is a good night; the two blocked ones are in the summary and in their own documents.
+
+**It keeps the Mac awake.** On macOS `loop` re-execs itself under `caffeinate -ims`, holding off idle,
+system and disk sleep for as long as it runs — `--no-caffeinate` or `"caffeinate": false` opts out.
+Two caveats worth knowing before you walk away: **a closed lid still sleeps**, and system sleep can
+only be held off **on AC power**, so plug the machine in. `loop` warns if you are on battery.
+
+To stop a session detached from a terminal, kill the pid in `.autopilot/lock` — `caffeinate` does not
+forward signals to its child. Ctrl-C in the foreground is fine, and prints the summary on the way out.
+
+**Each task is attempted at most once per session.** Several failure paths leave a task looking
+eligible afterwards — a worktree that would not create, a landing that would not fast-forward — and a
+loop that trusted the queue would re-run it until morning. Rather than detect that, `loop` simply
+never hands out the same task twice, so the session is guaranteed to terminate. Tasks finished on a
+standing `autopilot/*` branch are skipped for the same reason: merge or delete the branch to put them
+back in the queue.
+
+`--max-tasks` defaults to unlimited here and **ignores** the `maxTasks` config key, which exists to
+keep `run` at one task per fire. The concern behind that default — task N+1 written against
+assumptions task N invalidated — has not gone away; `loop` manages it the same way the scheduler does,
+by re-deriving `next` from a fresh branch tip after every landing, plus a circuit breaker a scheduler
+does not have.
+
+Check on it from another terminal with `autopilot.mjs status`, which shows the live task count and
+spend. A scheduled `run` firing during a loop correctly exits `4`.
 
 ## Scheduling
 
@@ -126,6 +179,7 @@ Everything lives in `.autopilot/`, which is added to `.git/info/exclude` automat
 |---|---|
 | `DIGEST.md` | The human summary |
 | `runs/<ts>-<id>.json` | Per-run record: outcome, verification output, cost, turns, denials |
+| `sessions/<ts>.json` | One `loop` session: what it attempted, why it stopped, what it cost |
 | `ledger.json` | Per-day spend, the input to the daily budget gate |
 | `audit.log` | Every Bash command the model attempted |
 | `autopilot.log` | One line per run start and end |
@@ -142,6 +196,13 @@ throwaway worktree rather than your checkout.
 
 `doctor --probe` spends about four cents proving that deny rules and hooks still hold under bypass. It
 is worth running after a Claude Code upgrade, because the guardrail model depends on it.
+
+**The worktree is not a sandbox.** It lives at `.autopilot/wt/<id>`, which is *inside* your checkout,
+so a model that walks up to "the repo root" can land in your working tree — this has been observed.
+`loop` re-checks that `tasks/` is clean before every task and stops the session the moment it is not,
+because once the checkout is dirty nothing will fast-forward again and the rest of the night would
+land on branches and merge nothing. Treat the worktree as isolation from *accidents*, not from a
+model that is actively wandering.
 
 `--in-place` skips the worktree and works directly in your checkout. It requires a clean tree so it
 can `git reset --hard` on failure, which means it refuses to start whenever you have uncommitted work.

@@ -124,7 +124,11 @@ fast-forwarded onto the branch. It is normally driven by a scheduler.
 
 ```sh
 node ${CLAUDE_PLUGIN_ROOT}/scripts/autopilot.mjs status   # or pick, digest, report, run
+node ${CLAUDE_PLUGIN_ROOT}/scripts/autopilot.mjs loop --until 07:30   # the whole queue, unattended
 ```
+
+`loop` keeps going until the queue is drained, skipping past blocked tasks instead of stopping. Tell
+the user to run it in their own terminal — it lasts hours.
 
 Two consequences for how you write tasks, both of which matter more here than in an interactive
 session, because there is nobody to ask:
@@ -134,6 +138,9 @@ session, because there is nobody to ask:
   Acceptance section from documentation into a gate.
 - **A document left full of template placeholders is marked `blocked` without being implemented**, so
   a half-written task quietly stalls instead of producing wrong work.
+- **Under `loop` the cost of a missing Acceptance command compounds.** A task landed on the model's
+  word alone becomes the base of the next task, and the one after that, with nobody checking until
+  morning.
 
 `docs/autopilot.md` is the operator guide. Do not set a task's status by hand to "retry" something
 autopilot blocked — read the blocker it appended to Notes, fix that, then `set <id> pending`.

@@ -39,6 +39,7 @@ const BOOLEAN_FLAGS = new Set([
   'probe',
   'uninstall',
   'all',
+  'no-caffeinate',
 ]);
 
 const DEFAULTS = {
@@ -52,6 +53,11 @@ const DEFAULTS = {
   acceptanceTimeoutSeconds: 600,
   setupTimeoutSeconds: 900,
   maxTasks: 1,
+  // loop only. `maxTasks` above is deliberately not reused: 1 is the right
+  // default for a single fire and the wrong one for an overnight session.
+  maxFailures: 3,
+  sessionBudgetUsd: 0,
+  caffeinate: true,
   branch: null,
   tasksDir: null,
   setup: null,
@@ -81,6 +87,7 @@ usage: node autopilot.mjs <command> [options]
 
 commands:
   run                      take the next task, implement it, verify it, land it
+  loop                     keep going until the queue is drained (leave it overnight)
   pick [--json]            show what would run next (read-only, changes nothing)
   finish <id> [--commit]   verify + set status for work already done here
   status                   lock, in-flight worktrees, queue, today's spend
@@ -104,8 +111,20 @@ run options:
   --no-verify              skip the independent Acceptance run (not recommended)
   --dry-run                resolve and print the plan; spawn nothing
 
+loop options: every run option above, plus
+  --max-tasks <n>          stop after n tasks (default: as many as there are)
+  --max-failures <n>       stop after n tasks in a row come back not-completed (default 3)
+  --until <HH:MM>          stop at the next occurrence of this local time
+  --max-hours <n>          stop after this many hours
+  --session-budget-usd <n> stop once this session has spent this much
+  --no-caffeinate          do not hold a power assertion (macOS)
+
 exit codes: ${EXIT.ok} done or nothing to do · ${EXIT.error} runner error · ${EXIT.preflight} preflight failed
             ${EXIT.blocked} task blocked · ${EXIT.locked} already running · ${EXIT.budget} budget exhausted
+
+loop reports ${EXIT.ok} for every bound it was given (queue drained, deadline, --max-tasks,
+session budget), ${EXIT.blocked} when --max-failures stopped it, ${EXIT.budget} when the daily
+budget ran out, and ${EXIT.error} when a task came back still eligible (see "no progress").
 `;
 
 // ---------------------------------------------------------------- utilities
@@ -303,8 +322,20 @@ function ensureIgnored(ctx) {
 
 let HELD_LOCK = null;
 let ACTIVE_WORKTREE = null;
+// Set by `loop`. A night that ends on Ctrl-C should still tell you what it got
+// through, so the summary is printed from the exit handler rather than the
+// bottom of the loop.
+let SESSION = null;
 
 process.on('exit', () => {
+  if (SESSION && !SESSION.summarized) {
+    SESSION.stop = SESSION.stop || { reason: 'interrupted', detail: 'stopped before the queue drained' };
+    try {
+      printSessionSummary(SESSION);
+    } catch {
+      /* never mask the real exit */
+    }
+  }
   if (HELD_LOCK) {
     try {
       fs.rmSync(HELD_LOCK);
@@ -320,8 +351,13 @@ process.on('exit', () => {
     }
   }
 });
+// 128 + signum is the POSIX convention, and it sits outside the 0-5 space the
+// exit-code contract already uses — so an interrupted session is no longer
+// indistinguishable from a crash. Exiting immediately is safe: the claim was
+// written inside the worktree, and the exit handler removes it.
+const SIGNUM = { SIGINT: 2, SIGTERM: 15, SIGHUP: 1 };
 for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
-  process.on(signal, () => process.exit(EXIT.error));
+  process.on(signal, () => process.exit(128 + SIGNUM[signal]));
 }
 
 function alive(pid) {
@@ -333,14 +369,23 @@ function alive(pid) {
   }
 }
 
-function acquireLock(ctx) {
+function acquireLock(ctx, meta = {}) {
   ensureDir(ctx.stateDir);
   const existing = readJson(ctx.lockFile, null);
   if (existing && existing.pid && alive(existing.pid)) return existing;
   if (existing) debug(`reclaiming stale lock from pid ${existing.pid}`);
-  writeJson(ctx.lockFile, { pid: process.pid, startedAt: now() });
+  writeJson(ctx.lockFile, { pid: process.pid, startedAt: now(), ...meta });
   HELD_LOCK = ctx.lockFile;
   return null;
+}
+
+// The lock doubles as the progress file: a loop runs for hours, and `status`
+// in another terminal is the only way to see how far it has got.
+function updateLock(ctx, patch) {
+  if (!HELD_LOCK) return;
+  const current = readJson(ctx.lockFile, null);
+  if (!current || current.pid !== process.pid) return;
+  writeJson(ctx.lockFile, { ...current, ...patch, updatedAt: now() });
 }
 
 function releaseLock() {
@@ -392,9 +437,19 @@ function tasksCli(args, cwd, options = {}) {
   return node([TASKS_CLI, ...args], { cwd, ...options });
 }
 
-function pickTask(ctx, id) {
+function pickTask(ctx, id, skip = []) {
   return withTasksCopy(ctx, (temp) => {
-    if (!temp) return { task: null, reason: `${ctx.tasksRel}/ does not exist` };
+    if (!temp) return { task: null, drained: true, reason: `${ctx.tasksRel}/ does not exist` };
+
+    // The copy is a throwaway, so the cheapest way to make `next` ignore a task
+    // is to tell the copy the task is blocked: `blocked` is never eligible, and
+    // it still reads as an *unsatisfied* dependency for anything downstream —
+    // which is what we want, since a task we could not finish must not release
+    // the tasks that were waiting on it. The real tasks/ is untouched.
+    for (const skipId of skip) {
+      const result = tasksCli(['set', skipId, 'blocked', '--dir', ctx.tasksRel, '--json'], temp);
+      if (result.code !== 0) debug(`skip: ${skipId} — ${result.stderr.trim() || 'not in the queue'}`);
+    }
 
     if (id) {
       const result = tasksCli(['list', '--all', '--json', '--dir', ctx.tasksRel], temp);
@@ -410,10 +465,18 @@ function pickTask(ctx, id) {
     }
 
     const result = tasksCli(['next', '--json', '--dir', ctx.tasksRel], temp);
+    // `drained` separates "there is no work" from "the queue could not be read".
+    // A loop must exit 0 for the first and 1 for the second.
     if (result.code === 3) {
-      return { task: null, reason: parseJsonLoose(result.stdout)?.reason || 'nothing eligible' };
+      return {
+        task: null,
+        drained: true,
+        reason: parseJsonLoose(result.stdout)?.reason || 'nothing eligible',
+      };
     }
-    if (result.code !== 0) return { task: null, reason: result.stderr.trim() || 'next failed' };
+    if (result.code !== 0) {
+      return { task: null, drained: false, reason: result.stderr.trim() || 'next failed' };
+    }
     return { task: parseJsonLoose(result.stdout)?.task || null };
   });
 }
@@ -686,7 +749,7 @@ function runSetup(ctx, workspace) {
   };
 }
 
-function createWorktree(ctx, task, baseSha) {
+function createWorktree(ctx, task, baseSha, targetBranch) {
   const branch = `autopilot/${task.id}`;
   const dir = path.join(ctx.stateDir, 'wt', task.id);
 
@@ -694,6 +757,19 @@ function createWorktree(ctx, task, baseSha) {
   if (fs.existsSync(dir)) git(['worktree', 'remove', '--force', dir], ctx.repoRoot);
   git(['worktree', 'prune'], ctx.repoRoot);
   if (gitLine(['rev-parse', '--verify', '--quiet', branch], ctx.repoRoot)) {
+    // Unless it is carrying work. A task that finished but could not
+    // fast-forward is sitting on this branch while the checkout still calls it
+    // pending — so it gets picked again, and a blind `branch -D` here would
+    // throw away a verified implementation.
+    const unmerged = targetBranch
+      ? gitLine(['rev-list', '--count', `${targetBranch}..${branch}`], ctx.repoRoot)
+      : null;
+    if (unmerged && unmerged !== '0') {
+      return {
+        ok: false,
+        reason: `${branch} is still unmerged (${unmerged} commit(s)) — review and \`git merge ${branch}\`, or delete it`,
+      };
+    }
     git(['branch', '-D', branch], ctx.repoRoot);
   }
 
@@ -729,6 +805,21 @@ function commitWorkspace(ctx, workspace, task, paths, message, model) {
   const result = git(['commit', '--quiet', '-m', body], workspace);
   if (result.code !== 0) return { ok: false, reason: result.stderr.trim() || 'git commit failed' };
   return { ok: true, sha: gitLine(['rev-parse', 'HEAD'], workspace) };
+}
+
+// Finished work that could not fast-forward is left on autopilot/<id>. The
+// branch is the durable record that the task was done, so the loop reads it
+// back rather than persisting a skip list of its own: merge or delete the
+// branch and the task returns to the queue by itself.
+function standingBranches(ctx) {
+  return (git(['branch', '--list', 'autopilot/*'], ctx.repoRoot).stdout || '')
+    .split('\n')
+    .map((line) => line.replace(/^[*+ ]+/, '').trim())
+    .filter(Boolean);
+}
+
+function standingTaskIds(ctx) {
+  return standingBranches(ctx).map((branch) => branch.replace(/^autopilot\//, ''));
 }
 
 // Fast-forward or nothing. Unattended conflict resolution produces exactly the
@@ -797,7 +888,7 @@ function runOne(ctx, task, flags) {
   let workspace = ctx.repoRoot;
   let worktree = null;
   if (!record.skippedSpawn && !flags['in-place']) {
-    const created = createWorktree(ctx, task, baseSha);
+    const created = createWorktree(ctx, task, baseSha, targetBranch);
     if (!created.ok) {
       record.reason = created.reason;
       return record;
@@ -873,6 +964,19 @@ function runOne(ctx, task, flags) {
 
       if (invocation.spawnError) {
         record.reason = `could not run claude: ${invocation.spawnError.message}`;
+        restore();
+        return record;
+      }
+
+      // A run that produced no output, no cost and a failure exit did not do
+      // any work — an expired token, a bad model alias, a rate limit. That is a
+      // runner error, not a blocked task. Without this the sentinel parser reads
+      // the empty output as `blocked`, and an auth failure at 01:00 would mark
+      // every remaining task blocked and commit the lie.
+      if (!invocation.ok && !invocation.costUsd && !String(invocation.text || '').trim() && !invocation.timedOut) {
+        const detail = invocation.stderr.split('\n').map((line) => line.trim()).filter(Boolean).pop();
+        record.reason = `claude did not run: ${detail || 'no output and a non-zero exit'}`;
+        record.claudeFailed = true;
         restore();
         return record;
       }
@@ -977,6 +1081,25 @@ function describeVerification(verification) {
   return `\`${verification.command}\` exited ${verification.code}`;
 }
 
+// One task, plus everything that has to happen around it whichever command
+// asked for it: the ledger, the run record, the digest, the log. `run` and
+// `loop` differ in when they stop, not in what a task costs them.
+function executeOne(ctx, task, flags) {
+  appendLog(ctx, `start ${task.id}`);
+
+  const record = runOne(ctx, task, flags);
+  record.finishedAt = now();
+  if (record.costUsd) recordSpend(ctx, record.costUsd);
+  writeJson(path.join(ctx.runsDir, `${stamp()}-${task.id}.json`), record);
+  writeDigest(ctx);
+
+  appendLog(
+    ctx,
+    `end ${task.id} status=${record.status} landed=${record.landed || 'none'} cost=${(record.costUsd || 0).toFixed(4)} reason=${JSON.stringify(record.reason || '')}`,
+  );
+  return record;
+}
+
 // -------------------------------------------------------------- run command
 
 function cmdRun(flags) {
@@ -1040,20 +1163,11 @@ function cmdRun(flags) {
 
   for (let done = 0; done < maxTasks && task; done++) {
     note(`${task.id} — ${task.title}`);
-    appendLog(ctx, `start ${task.id}`);
 
-    const record = runOne(ctx, task, flags);
-    record.finishedAt = now();
-    if (record.costUsd) recordSpend(ctx, record.costUsd);
-    writeJson(path.join(ctx.runsDir, `${stamp()}-${task.id}.json`), record);
-    writeDigest(ctx);
+    const record = executeOne(ctx, task, flags);
 
     const landed = record.landed ? ` · ${record.landed}` : '';
     note(`  ${record.status}${landed} — ${record.reason || ''}`);
-    appendLog(
-      ctx,
-      `end ${task.id} status=${record.status} landed=${record.landed || 'none'} cost=${(record.costUsd || 0).toFixed(4)} reason=${JSON.stringify(record.reason || '')}`,
-    );
 
     if (record.status !== 'completed') {
       exitCode = record.status === 'blocked' ? EXIT.blocked : EXIT.error;
@@ -1071,6 +1185,452 @@ function cmdRun(flags) {
 
   releaseLock();
   process.exit(exitCode);
+}
+
+// ------------------------------------------------------------- loop command
+
+const CAFFEINATE_GUARD = 'AUTOPILOT_CAFFEINATED';
+const CAFFEINATE = '/usr/bin/caffeinate';
+
+// An overnight session is worth nothing if the Mac sleeps twenty minutes in, so
+// the loop re-execs itself under a power assertion rather than asking the user
+// to remember. `-i` idle sleep, `-m` disk idle sleep, `-s` system sleep on AC.
+// Deliberately not `-d`: the display should still go dark overnight.
+//
+// This runs before the lock is taken, so the outer process never holds one.
+function maybeCaffeinate(ctx, flags) {
+  if (process.platform !== 'darwin') return;
+  if (flags['no-caffeinate'] || ctx.config.caffeinate === false) return;
+  if (process.env[CAFFEINATE_GUARD]) return;
+  if (!fs.existsSync(CAFFEINATE)) {
+    debug(`${CAFFEINATE} not found — running without a power assertion`);
+    return;
+  }
+
+  const child = spawnSync(CAFFEINATE, ['-ims', process.execPath, ...process.argv.slice(1)], {
+    stdio: 'inherit',
+    env: { ...process.env, [CAFFEINATE_GUARD]: '1' },
+  });
+  // Losing the assertion is worse than losing the run: fall through and go on
+  // uncaffeinated rather than refusing to start.
+  if (child.error) {
+    note(`could not hold a power assertion (${child.error.message}) — the machine may sleep`);
+    return;
+  }
+  process.exit(child.status === null ? EXIT.error : child.status);
+}
+
+// `--until 07:00` means the next 07:00, whether that is later today or
+// tomorrow morning — which is the only reading that makes sense at midnight.
+function resolveDeadline(flags) {
+  const limits = [];
+  if (flags['max-hours'] !== undefined) {
+    const hours = num(flags['max-hours'], NaN);
+    if (!Number.isFinite(hours) || hours <= 0) die('--max-hours needs a positive number');
+    limits.push(Date.now() + hours * 3600 * 1000);
+  }
+  if (flags.until !== undefined) {
+    const match = String(flags.until).match(/^(\d{1,2}):(\d{2})$/);
+    if (!match) die('--until needs a local time like 07:00');
+    const [, hh, mm] = match;
+    if (Number(hh) > 23 || Number(mm) > 59) die(`--until ${flags.until} is not a time`);
+    const at = new Date();
+    at.setHours(Number(hh), Number(mm), 0, 0);
+    if (at.getTime() <= Date.now()) at.setDate(at.getDate() + 1);
+    limits.push(at.getTime());
+  }
+  return limits.length ? Math.min(...limits) : null;
+}
+
+// Every task commits tasks/, so an uncommitted change there makes
+// `merge --ff-only` refuse for *every* task: the whole session finishes on
+// autopilot/* branches and nothing merges. tasks.mjs rewrites index.json on
+// every command, so this is easy to walk into just by running `list` — and the
+// model can cause it mid-session too, since the worktree sits inside the
+// checkout and "the repo root" is one `cd ..` away.
+function dirtyTaskDir(ctx) {
+  return git(['status', '--porcelain', '--', ctx.tasksRel], ctx.repoRoot).stdout.trim();
+}
+
+// An upper bound, not a prediction: it ignores `dependsOn`, and a task blocked
+// tonight takes its dependants out of reach with it. Good enough to size the
+// budget warning, which is all it is for.
+function openCount(ctx) {
+  return withTasksCopy(ctx, (temp) => {
+    if (!temp) return 0;
+    const result = tasksCli(['list', '--json', '--dir', ctx.tasksRel], temp);
+    if (result.code !== 0) return 0;
+    const tasks = parseJsonLoose(result.stdout)?.tasks || [];
+    return tasks.filter((t) => t.status === 'pending' || t.status === 'in_progress').length;
+  });
+}
+
+function describeQueue(ctx, skipped) {
+  const counts = queueCounts(ctx) || {};
+  const parts = ['pending', 'in_progress', 'blocked', 'completed']
+    .filter((status) => counts[status])
+    .map((status) => `${counts[status]} ${status}`);
+  const tail = skipped ? `; ${skipped} already handled this session` : '';
+  return `nothing else eligible — ${parts.join(', ') || 'no tasks'}${tail}`;
+}
+
+function humanDuration(ms) {
+  const minutes = Math.round(ms / 60000);
+  const hours = Math.floor(minutes / 60);
+  return hours ? `${hours}h ${String(minutes % 60).padStart(2, '0')}m` : `${minutes}m`;
+}
+
+function clockOf(date) {
+  return `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`;
+}
+
+// Every line carries the running tally, so any single line scrolled back to in
+// the morning answers "how far did it get" without reading the rest.
+function noteProgress(session, task, record) {
+  const elapsed = Date.now() - session.startedMs;
+  const head = `[${clockOf(new Date())} +${humanDuration(elapsed)}]`;
+  const pad = ' '.repeat(head.length);
+  const landed = record.landed ? ` · ${record.landed}` : '';
+  const verified = describeVerification(record.verification);
+  const cost = `$${(record.costUsd || 0).toFixed(3)}`;
+  const turns = record.claude?.turns ? `${record.claude.turns} turns · ` : '';
+
+  note(`${head} ${task.id} — ${task.title}`);
+  note(`${pad} ${record.status}${landed} · ${turns}${cost} · ${verified}`);
+  if (record.reason) note(`${pad} ${record.reason}`);
+  note(
+    `${pad} session: ${session.completed.length} done · ${session.blocked.length} blocked · ` +
+      `$${session.costUsd.toFixed(2)} · ${humanDuration(elapsed)} elapsed`,
+  );
+}
+
+function printSessionSummary(session) {
+  session.summarized = true;
+  const elapsed = Date.now() - session.startedMs;
+  const attempted = session.completed.length + session.blocked.length + session.errors.length;
+  const lines = [
+    '',
+    `autopilot loop — ${humanDuration(elapsed)} · ${attempted} task(s) · $${session.costUsd.toFixed(2)}`,
+    '',
+  ];
+
+  const group = (label, entries) => {
+    if (!entries.length) return;
+    lines.push(`  ${label.padEnd(10)} ${String(entries.length).padEnd(3)} ${entries[0]}`);
+    for (const entry of entries.slice(1)) lines.push(`  ${' '.repeat(10)} ${' '.repeat(3)} ${entry}`);
+  };
+
+  group('completed', session.completed.map((r) => r.id));
+  group('blocked', session.blocked.map((r) => `${r.id} (${r.reason || 'no reason recorded'})`));
+  group('errors', session.errors.map((r) => `${r.id} (${r.reason || 'no reason recorded'})`));
+  group('unmerged', session.unmerged.map((r) => `${r.worktreeBranch} did not fast-forward`));
+
+  lines.push('');
+  lines.push(`stopped: ${session.stop?.reason || 'unknown'}${session.stop?.detail ? ` — ${session.stop.detail}` : ''}`);
+  lines.push(`next:    ${path.join(STATE_DIRNAME, 'DIGEST.md')} · git log --oneline`);
+  lines.push('');
+  process.stdout.write(`${lines.join('\n')}\n`);
+}
+
+function writeSessionRecord(ctx, session) {
+  const record = {
+    mode: 'loop',
+    startedAt: session.startedAt,
+    finishedAt: now(),
+    durationMs: Date.now() - session.startedMs,
+    costUsd: Number(session.costUsd.toFixed(6)),
+    stop: session.stop,
+    completed: session.completed.map((r) => r.id),
+    blocked: session.blocked.map((r) => ({ id: r.id, reason: r.reason })),
+    errors: session.errors.map((r) => ({ id: r.id, reason: r.reason })),
+    unmerged: session.unmerged.map((r) => r.worktreeBranch),
+  };
+  writeJson(path.join(ctx.stateDir, 'sessions', `${stamp()}.json`), record);
+  appendLog(
+    ctx,
+    `loop-end stop=${session.stop?.reason} tasks=${record.completed.length + record.blocked.length + record.errors.length} cost=${record.costUsd.toFixed(4)}`,
+  );
+}
+
+function cmdLoop(flags) {
+  const ctx = context(flags);
+
+  // ---- preflight
+  if (!fs.existsSync(ctx.tasksDir)) {
+    note(`${ctx.tasksRel}/ does not exist — nothing to do`);
+    process.exit(EXIT.ok);
+  }
+  if (flags.id) die('loop works the whole queue; use `run --id <id>` for one task');
+  if (run('claude', ['--version']).code !== 0) {
+    die('`claude` is not on PATH', EXIT.preflight);
+  }
+  if (flags['in-place']) {
+    die('loop needs a worktree per task so a failed attempt can be thrown away; --in-place is run-only', EXIT.preflight);
+  }
+  const targetBranch = flags.branch || ctx.config.branch || currentBranch(ctx.repoRoot);
+  if (!targetBranch) die('the checkout is on a detached HEAD; pass --branch', EXIT.preflight);
+
+  const dirtyTasks = dirtyTaskDir(ctx);
+  if (dirtyTasks) {
+    die(
+      `${ctx.tasksRel}/ has uncommitted changes, so nothing would fast-forward:\n${dirtyTasks}\n` +
+        `commit or stash them first (\`git add ${ctx.tasksRel} && git commit -m "sync tasks"\`)`,
+      EXIT.preflight,
+    );
+  }
+
+  const deadline = resolveDeadline(flags);
+  const maxTasks = flags['max-tasks'] === undefined ? Infinity : Math.max(1, num(flags['max-tasks'], 1));
+  const maxFailures = Math.max(1, num(flags['max-failures'], ctx.config.maxFailures));
+  const dailyBudget = num(flags['daily-budget-usd'], ctx.config.dailyBudgetUsd);
+  const perTaskBudget = num(flags['max-budget-usd'], ctx.config.maxBudgetUsd);
+  const sessionBudget = num(flags['session-budget-usd'], ctx.config.sessionBudgetUsd);
+
+  const eligible = openCount(ctx);
+  const spentToday = ledgerFor(ctx).costUsd;
+  const headroom = dailyBudget > 0 ? dailyBudget - spentToday : Infinity;
+  const worstCase = eligible * perTaskBudget;
+
+  const notePlan = () => {
+    note(`autopilot loop — ${eligible} eligible task(s) onto ${targetBranch}`);
+    note(`  model ${flags.model || ctx.config.model} · up to $${perTaskBudget.toFixed(2)} per task`);
+    if (deadline) note(`  until ${clockOf(new Date(deadline))} (${humanDuration(deadline - Date.now())} from now)`);
+    if (maxTasks !== Infinity) note(`  at most ${maxTasks} task(s)`);
+    note(`  stops after ${maxFailures} task(s) in a row come back not-completed`);
+    if (sessionBudget > 0) note(`  session cap $${sessionBudget.toFixed(2)}`);
+
+    // The failure mode this catches is finding at 8am that it stopped after
+    // three tasks because the daily cap was set for a 90-minute scheduler
+    // rather than for a night.
+    if (dailyBudget > 0 && worstCase > headroom) {
+      note(
+        `  ! ${eligible} task(s) could cost up to $${worstCase.toFixed(2)}, but only $${headroom.toFixed(2)} of ` +
+          `today's $${dailyBudget.toFixed(2)} budget is left — raise dailyBudgetUsd or pass --daily-budget-usd ` +
+          `if you want the whole queue tonight`,
+      );
+    }
+    if (!ctx.config.setup && !(ctx.config.link || []).length) {
+      note(
+        '  ! neither `setup` nor `link` is configured: every worktree starts as a bare checkout with no ' +
+          'node_modules, .env or build cache. If Acceptance needs any of that, every task will block.',
+      );
+    }
+    // `caffeinate -s` only holds on AC. This is the most common reason an
+    // overnight session is found stalled in the morning.
+    if (process.platform === 'darwin' && /Battery Power/.test(run('pmset', ['-g', 'batt']).stdout)) {
+      note('  ! on battery — system sleep cannot be held off. Plug the machine in.');
+    }
+    const standing = standingBranches(ctx);
+    if (standing.length) {
+      note(`  ! skipping ${standing.length} task(s) already finished on ${standing.join(', ')} — merge or delete to requeue`);
+    }
+  };
+
+  if (flags['dry-run']) {
+    notePlan();
+    process.stdout.write(
+      `${JSON.stringify(
+        {
+          eligible,
+          branch: targetBranch,
+          model: flags.model || ctx.config.model,
+          stopConditions: {
+            queueDrained: true,
+            maxTasks: maxTasks === Infinity ? null : maxTasks,
+            maxFailures,
+            deadline: deadline ? new Date(deadline).toISOString() : null,
+            sessionBudgetUsd: sessionBudget || null,
+            dailyBudgetUsd: dailyBudget || null,
+          },
+          spentToday,
+          caffeinate:
+            process.platform === 'darwin' && !flags['no-caffeinate'] && ctx.config.caffeinate !== false,
+        },
+        null,
+        2,
+      )}\n`,
+    );
+    process.exit(EXIT.ok);
+  }
+
+  // Re-exec before the banner, or the plan prints twice: once here and once in
+  // the caffeinated child.
+  maybeCaffeinate(ctx, flags);
+  notePlan();
+
+  const held = acquireLock(ctx, { mode: 'loop', tasksDone: 0, costUsd: 0 });
+  if (held) {
+    note(`already running (pid ${held.pid}, since ${held.startedAt})`);
+    process.exit(EXIT.locked);
+  }
+  ensureIgnored(ctx);
+  ensureDir(ctx.runsDir);
+  appendLog(ctx, `loop-start eligible=${eligible} branch=${targetBranch}`);
+
+  const session = {
+    startedAt: now(),
+    startedMs: Date.now(),
+    completed: [],
+    blocked: [],
+    errors: [],
+    unmerged: [],
+    costUsd: 0,
+    stop: null,
+    summarized: false,
+  };
+  SESSION = session;
+
+  // One attempt per task per session, and that is the whole termination
+  // argument. Several runOne paths return without the checkout's copy of the
+  // task ever changing status — worktree creation, setup, the claim, the claude
+  // spawn and the commit all bail early — and even the ordinary blocked path
+  // writes the status onto autopilot/<id> only, which never reaches the
+  // checkout when land() refuses the fast-forward. In all of those `next` hands
+  // back the same task, and a loop that trusts it re-runs the task until
+  // morning.
+  //
+  // So the loop does not try to detect no-progress; it refuses to attempt a
+  // task twice. The skip set grows by one every iteration, so a session can
+  // attempt at most one task per document — a property that survives future
+  // edits to runOne, which an enumeration of its exit paths would not.
+  const attempted = new Set();
+  let consecutiveFailures = 0;
+  let lastRecord = null;
+
+  for (;;) {
+    if (session.completed.length + session.blocked.length + session.errors.length >= maxTasks) {
+      session.stop = { reason: 'max-tasks', code: EXIT.ok, detail: `${maxTasks} reached` };
+      break;
+    }
+    // Never start a task the deadline cannot contain: a worst-case run is
+    // `timeoutSeconds` long, so starting one ten minutes before the deadline
+    // buys an overrun or a wasted spawn. The session may therefore finish up to
+    // one timeout early.
+    const perTaskMs = num(flags.timeout, ctx.config.timeoutSeconds) * 1000;
+    if (deadline && Date.now() + perTaskMs >= deadline) {
+      session.stop = {
+        reason: 'deadline',
+        code: EXIT.ok,
+        detail: `${clockOf(new Date(deadline))} is less than one task's worst case away`,
+      };
+      break;
+    }
+    if (sessionBudget > 0 && session.costUsd >= sessionBudget) {
+      session.stop = {
+        reason: 'session-budget',
+        code: EXIT.ok,
+        detail: `$${session.costUsd.toFixed(2)} of $${sessionBudget.toFixed(2)}`,
+      };
+      break;
+    }
+    const spent = ledgerFor(ctx).costUsd;
+    if (dailyBudget > 0 && spent >= dailyBudget) {
+      session.stop = {
+        reason: 'daily-budget',
+        code: EXIT.budget,
+        detail: `$${spent.toFixed(2)} of $${dailyBudget.toFixed(2)} spent today`,
+      };
+      break;
+    }
+    // Re-checked every iteration, not just at preflight: a task can dirty the
+    // checkout while it runs (the worktree lives inside it, so the model is one
+    // `cd ..` from the real tree). Once tasks/ is dirty nothing will
+    // fast-forward again, so the rest of the night would land on branches and
+    // merge nothing. Stop while the damage is one task wide.
+    const dirtiedMidRun = dirtyTaskDir(ctx);
+    if (dirtiedMidRun) {
+      session.stop = {
+        reason: 'checkout dirtied',
+        code: EXIT.error,
+        detail:
+          `${ctx.tasksRel}/ was modified during the session, so nothing further can fast-forward:\n` +
+          `${dirtiedMidRun}\nreview it, commit or discard, then run loop again`,
+      };
+      break;
+    }
+    if (consecutiveFailures >= maxFailures) {
+      session.stop = {
+        reason: 'too-many-failures',
+        code: EXIT.blocked,
+        detail: `${consecutiveFailures} task(s) in a row came back not-completed`,
+      };
+      break;
+    }
+
+    // Standing autopilot/* branches are the cross-session half of the same
+    // problem: work that finished but could not fast-forward, while the
+    // checkout still calls the task pending. Deriving the skip from the branch
+    // means merging or deleting it puts the task back in the queue by itself,
+    // with no extra state to keep in sync.
+    const skip = [...new Set([...attempted, ...standingTaskIds(ctx)])];
+    const picked = pickTask(ctx, null, skip);
+    if (!picked.task) {
+      // Not picked.reason: it was computed against the copy, where every task
+      // attempted this session was marked blocked to keep it out of `next`.
+      // Reporting that back would call finished work "blocked". Describe the
+      // real queue instead.
+      session.stop = picked.drained
+        ? { reason: 'queue drained', code: EXIT.ok, detail: describeQueue(ctx, skip.length) }
+        : { reason: 'queue unreadable', code: EXIT.error, detail: picked.reason };
+      break;
+    }
+
+    const task = picked.task;
+    // Only reachable if the skip above failed to take — tasks.mjs erroring
+    // inside the throwaway copy, say. Spinning all night is the one outcome
+    // worse than stopping early, so halt rather than trust it.
+    if (attempted.has(task.id)) {
+      session.stop = {
+        reason: 'no progress',
+        code: EXIT.error,
+        detail:
+          `${task.id} was handed back after an attempt — the skip list is not taking effect. ` +
+          `Last outcome: ${lastRecord?.status || 'unknown'} (${lastRecord?.reason || 'no reason'}), ` +
+          `landed: ${lastRecord?.landed || 'nothing'}.`,
+      };
+      break;
+    }
+    attempted.add(task.id);
+    updateLock(ctx, { currentTask: task.id });
+
+    const record = executeOne(ctx, task, flags);
+    lastRecord = record;
+    session.costUsd += record.costUsd || 0;
+
+    if (record.status === 'completed') {
+      session.completed.push(record);
+      consecutiveFailures = 0;
+    } else {
+      (record.status === 'blocked' ? session.blocked : session.errors).push(record);
+      // An unwritten task document costs nothing and is a content problem, not
+      // a systemic one. Counting a run of them would stop the session before it
+      // reached the good tasks sitting behind them.
+      if (!record.skippedSpawn) consecutiveFailures += 1;
+    }
+    if (record.landed === 'branch-only' && record.worktreeBranch) session.unmerged.push(record);
+
+    // Claude failing to run at all is not going to fix itself, and on the very
+    // first task it means the session never had a chance — stop now rather than
+    // burning two more attempts proving it.
+    if (record.claudeFailed && session.completed.length === 0) {
+      noteProgress(session, task, record);
+      session.stop = { reason: 'claude did not run', code: EXIT.error, detail: record.reason };
+      break;
+    }
+
+    noteProgress(session, task, record);
+    updateLock(ctx, {
+      tasksDone: session.completed.length + session.blocked.length + session.errors.length,
+      costUsd: Number(session.costUsd.toFixed(4)),
+      currentTask: null,
+    });
+  }
+
+  writeDigest(ctx);
+  writeSessionRecord(ctx, session);
+  printSessionSummary(session);
+  releaseLock();
+  process.exit(session.stop?.code ?? EXIT.ok);
 }
 
 // ---------------------------------------------------- pick / finish command
@@ -1167,16 +1727,24 @@ function recentRuns(ctx, limit = 20) {
     .filter(Boolean);
 }
 
+// A loop keeps its progress in the lock file, so `status` from another terminal
+// is a live view rather than a "yes, something is running".
+function describeRunning(lock) {
+  const head = `${lock.mode || 'run'} pid ${lock.pid} since ${lock.startedAt}`;
+  if (lock.mode !== 'loop') return head;
+  const parts = [`${lock.tasksDone || 0} done`];
+  if (lock.currentTask) parts.push(`on ${lock.currentTask}`);
+  parts.push(`$${(lock.costUsd || 0).toFixed(2)}`);
+  return `${head} · ${parts.join(' · ')}`;
+}
+
 function cmdStatus(flags) {
   const ctx = context(flags);
   const lock = readJson(ctx.lockFile, null);
   const worktrees = (git(['worktree', 'list', '--porcelain'], ctx.repoRoot).stdout.match(/^worktree (.+)$/gm) || [])
     .map((line) => line.replace('worktree ', ''))
     .filter((dir) => dir.includes(path.join(STATE_DIRNAME, 'wt')));
-  const branches = (git(['branch', '--list', 'autopilot/*'], ctx.repoRoot).stdout || '')
-    .split('\n')
-    .map((line) => line.replace(/^[*+ ]+/, '').trim())
-    .filter(Boolean);
+  const branches = standingBranches(ctx);
   const payload = {
     repo: ctx.repoRoot,
     branch: currentBranch(ctx.repoRoot),
@@ -1197,7 +1765,7 @@ function cmdStatus(flags) {
     `repo      ${payload.repo}`,
     `branch    ${payload.branch || '(detached)'}`,
     `queue     ${payload.queue ? Object.entries(payload.queue).filter(([, n]) => n).map(([k, n]) => `${n} ${k}`).join(', ') : 'no tasks/ directory'}`,
-    `running   ${payload.running ? `pid ${payload.running.pid} since ${payload.running.startedAt}` : 'no'}`,
+    `running   ${payload.running ? describeRunning(payload.running) : 'no'}`,
     `today     ${payload.today.runs} run(s), $${payload.today.costUsd.toFixed(2)}`,
   ];
   if (payload.unmergedBranches.length) {
@@ -1240,10 +1808,7 @@ function cmdReport(flags) {
 function writeDigest(ctx) {
   const runs = recentRuns(ctx, 25);
   const spend = ledgerFor(ctx);
-  const branches = (git(['branch', '--list', 'autopilot/*'], ctx.repoRoot).stdout || '')
-    .split('\n')
-    .map((line) => line.replace(/^[*+ ]+/, '').trim())
-    .filter(Boolean);
+  const branches = standingBranches(ctx);
 
   const lines = [
     '# Autopilot digest',
@@ -1550,6 +2115,7 @@ if (!command || command === 'help' || flags.help) {
 
 const commands = {
   run: () => cmdRun(flags),
+  loop: () => cmdLoop(flags),
   pick: () => cmdPick(flags),
   finish: () => cmdFinish(flags, positional),
   status: () => cmdStatus(flags),
