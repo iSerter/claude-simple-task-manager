@@ -80,6 +80,44 @@ describe('frontmatter round-trip', () => {
     });
   }
 
+  // Autopilot refuses to fast-forward while tasks/ is dirty, so a sync that
+  // only re-spells `'a — b'` as `"a — b"` was enough to stop a whole night.
+  test('leaves a document that already means the right thing byte-identical', () => {
+    const dir = fresh();
+    const original =
+      `---\n` +
+      `id: 01-t\n` +
+      `title: '01 — Stop 400ing the quiz, please'\n` +
+      `status: pending\n` +
+      `priority: P1\n` +
+      `tags: [backend, 'api-v2']\n` +
+      `dependsOn: []\n` +
+      `created: 2026-01-02\n` +
+      `---\n\n# body\n`;
+    write(dir, 'tasks/01-t.md', original);
+    tasks(dir, 'sync');
+    assert.equal(read(dir, 'tasks/01-t.md'), original, 'sync rewrote nothing');
+    const t = json(tasks(dir, 'list', '--json')).tasks[0];
+    assert.equal(t.title, '01 — Stop 400ing the quiz, please');
+    assert.deepEqual(t.tags, ['backend', 'api-v2']);
+    rm(dir);
+  });
+
+  test('a status write keeps the other lines as the author spelled them', () => {
+    const dir = fresh();
+    write(
+      dir,
+      'tasks/01-t.md',
+      `---\nid: 01-t\ntitle: 'A — B'\nstatus: pending\npriority: P1\ntags: []\ndependsOn: []\ncreated: 2026-01-02\n---\n\n# body\n`,
+    );
+    tasks(dir, 'sync');
+    tasks(dir, 'set', '01', 'completed');
+    const text = read(dir, 'tasks/01-t.md');
+    assert.match(text, /^title: 'A — B'$/m, 'only the status line changed');
+    assert.match(text, /^status: completed$/m);
+    rm(dir);
+  });
+
   test('strips a real comment but not a mid-value hash', () => {
     const dir = fresh();
     write(

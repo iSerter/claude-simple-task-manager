@@ -271,6 +271,9 @@ function parseInlineList(raw) {
 
 function parseYamlBlock(lines) {
   const data = {};
+  // The text each key was spelled with, so a value that survives the round trip
+  // can be written back exactly as the author typed it. See `stringifyFrontmatter`.
+  const raw = {};
   let listKey = null;
   for (const line of lines) {
     if (!line.trim() || line.trim().startsWith('#')) continue;
@@ -291,13 +294,14 @@ function parseYamlBlock(lines) {
     }
     listKey = null;
     data[key] = trimmed.startsWith('[') ? parseInlineList(trimmed) : parseScalar(trimmed);
+    raw[key] = trimmed;
   }
-  return data;
+  return { data, raw };
 }
 
 function parseFrontmatter(text) {
   const lines = text.split(/\r?\n/);
-  if (lines[0]?.trim() !== '---') return { data: null, body: text };
+  if (lines[0]?.trim() !== '---') return { data: null, raw: {}, body: text };
   let end = -1;
   for (let i = 1; i < lines.length; i++) {
     if (lines[i].trim() === '---') {
@@ -305,9 +309,11 @@ function parseFrontmatter(text) {
       break;
     }
   }
-  if (end === -1) return { data: null, body: text };
+  if (end === -1) return { data: null, raw: {}, body: text };
+  const { data, raw } = parseYamlBlock(lines.slice(1, end));
   return {
-    data: parseYamlBlock(lines.slice(1, end)),
+    data,
+    raw,
     body: lines.slice(end + 1).join('\n').replace(/^\n+/, ''),
   };
 }
@@ -326,22 +332,48 @@ function formatList(values) {
 
 const FIELD_ORDER = ['id', 'title', 'status', 'priority', 'tags', 'dependsOn', 'created'];
 
-function stringifyFrontmatter(meta, extras = {}) {
+// `'a — b'` and `"a — b"` are the same string, and so are `tags: [ a ]` and
+// `tags: [a]`. Re-spelling one as the other leaves every document dirty after a
+// sync that changed nothing, which is enough to stop autopilot from
+// fast-forwarding. So keep the author's text whenever it parses back to the
+// value we are about to write; only a real change re-formats the line.
+function preserved(text, value) {
+  if (text === undefined) return null;
+  const parsed = text.startsWith('[') ? parseInlineList(text) : parseScalar(text);
+  if (Array.isArray(value)) {
+    const same =
+      Array.isArray(parsed) &&
+      parsed.length === value.length &&
+      parsed.every((v, i) => v === value[i]);
+    return same ? text : null;
+  }
+  if (Array.isArray(parsed)) return null;
+  // A missing scalar is written as `""`, and both `null` and `''` mean that.
+  const normalize = (v) => (v === null || v === undefined ? '' : String(v));
+  return normalize(parsed) === normalize(value) ? text : null;
+}
+
+function formatField(key, value, raw) {
+  const kept = preserved(raw[key], value);
+  if (kept !== null) return `${key}: ${kept}`;
+  return `${key}: ${Array.isArray(value) ? formatList(value) : formatScalar(value)}`;
+}
+
+function stringifyFrontmatter(meta, extras = {}, raw = {}) {
   const lines = ['---'];
   for (const key of FIELD_ORDER) {
-    const value = meta[key];
-    lines.push(`${key}: ${Array.isArray(value) ? formatList(value) : formatScalar(value)}`);
+    lines.push(formatField(key, meta[key], raw));
   }
   for (const [key, value] of Object.entries(extras)) {
     if (FIELD_ORDER.includes(key)) continue;
-    lines.push(`${key}: ${Array.isArray(value) ? formatList(value) : formatScalar(value)}`);
+    lines.push(formatField(key, value, raw));
   }
   lines.push('---');
   return lines.join('\n');
 }
 
-function writeDocument(file, meta, extras, body) {
-  const text = `${stringifyFrontmatter(meta, extras)}\n\n${body.replace(/^\n+/, '')}`;
+function writeDocument(file, meta, extras, body, raw = {}) {
+  const text = `${stringifyFrontmatter(meta, extras, raw)}\n\n${body.replace(/^\n+/, '')}`;
   writeFileAtomic(file, text.endsWith('\n') ? text : `${text}\n`);
 }
 
@@ -503,7 +535,7 @@ function fileDate(file) {
 // This is how a hand-dropped markdown file gets adopted into the queue.
 function normalizeDocument(doc) {
   const text = fs.readFileSync(doc.full, 'utf8');
-  const { data, body } = parseFrontmatter(text);
+  const { data, raw, body } = parseFrontmatter(text);
   const meta = data || {};
 
   const rawTitle = Array.isArray(meta.title) ? meta.title.join(', ') : meta.title;
@@ -528,7 +560,7 @@ function normalizeDocument(doc) {
     extras[key] = value;
   }
 
-  const rewritten = `${stringifyFrontmatter(next, extras)}\n\n${body.replace(/^\n+/, '')}`;
+  const rewritten = `${stringifyFrontmatter(next, extras, raw)}\n\n${body.replace(/^\n+/, '')}`;
   const normalized = rewritten.endsWith('\n') ? rewritten : `${rewritten}\n`;
   const changed = normalized !== text;
   if (changed) writeFileAtomic(doc.full, normalized);
@@ -874,7 +906,7 @@ function cmdSet(flags, positional) {
   if (!task) fail(`no task matches "${ref}"`);
 
   const full = path.join(dir, task.file);
-  const { data, body } = parseFrontmatter(fs.readFileSync(full, 'utf8'));
+  const { data, raw, body } = parseFrontmatter(fs.readFileSync(full, 'utf8'));
   const previous = data.status;
   const extras = Object.fromEntries(
     Object.entries(data).filter(([key]) => !FIELD_ORDER.includes(key)),
@@ -892,6 +924,7 @@ function cmdSet(flags, positional) {
     },
     extras,
     body,
+    raw,
   );
 
   const result = sync(dir);
