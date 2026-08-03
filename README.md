@@ -88,6 +88,13 @@ immediately without spawning anything.
 Verification is not the model's word for it: the runner extracts the fenced command under
 `## Acceptance` and runs it itself, and nothing lands unless it exits 0.
 
+Spend is uncapped by default — a dollar cap truncates a task mid-edit rather than stopping it, and a
+truncated run lands as blocked with its work thrown away. Hitting Claude's 5-hour session limit is a
+pause, not a failure: `loop` waits for the window to reopen and takes the same task again.
+
+Commits are conventional commits, so a repo with commitlint in a `commit-msg` hook accepts them — and
+if a hook rejects one anyway, the worktree is left standing with the work in it rather than deleted.
+
 Read `.autopilot/DIGEST.md` when you get back. Full guide: [docs/autopilot.md](docs/autopilot.md).
 
 ## Reliability
@@ -106,8 +113,10 @@ and how each one is checked.
 | **Nothing lands unverified** | The runner extracts the Acceptance command and runs it itself. A `completed` claim from the model with a failing command is recorded as `blocked`. |
 | **A misconfiguration is loud** | A malformed or unknown-key `.autopilot.json` fails preflight instead of silently reverting to defaults. |
 | **Unattended runs terminate** | Each task is attempted at most once per session, so a loop cannot spin on a task that keeps looking eligible. |
+| **Finished work is never thrown away** | A commit a repo hook rejects leaves the worktree and its branch standing, with the hook's output as the reason. The next run refuses to reuse that worktree rather than deleting it. |
+| **A spent usage window is a pause** | A rate-limited run writes no status, no note and no commit. The loop waits for the reset and retries the same task from a clean base. |
 
-Verified by 170+ tests on `node:test` — no test framework, no dependencies — covering the frontmatter
+Verified by 210+ tests on `node:test` — no test framework, no dependencies — covering the frontmatter
 round-trip, queue ordering, and the full runner lifecycle against a stub `claude` on `PATH`. CI runs
 them on Node 18, 20 and 22, on Linux and macOS, and fails the build if a dependency is ever added.
 

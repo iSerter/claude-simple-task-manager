@@ -34,6 +34,35 @@ preflight → lock → budget → pick → worktree → setup → claude → ver
 Your working checkout is never the working directory. You can have uncommitted changes, and you can
 keep editing while a run is in progress.
 
+## The shape of a commit
+
+Every commit is a conventional commit, because a repo that runs commitlint from a `commit-msg` hook
+rejects anything else and an unattended run has nobody to reword it:
+
+```
+chore(task-67): retry the results email instead of stranding the lead in 'pending'
+
+added `NurtureCron.retryResults()` plus `EmailService.sendResultsForLead()` and a
+`results_failed` state, with new tests covering every branch of the retry path
+
+Verified: model-only — no runnable Acceptance block
+Task: 67-retry-leads-stranded-in-pending
+
+Implemented by simple-task-manager autopilot (sonnet).
+
+Co-Authored-By: Claude <noreply@anthropic.com>
+```
+
+The scope is the task number, the header and every body line are held under `commitMaxLineChars`, and
+the full task id survives as a `Task:` trailer. `chore` is the default type because it is valid
+everywhere and does not trip a release-please style release; set `commitType` to `fix` or `feat` if
+your queue is one kind of work.
+
+**A rejected commit never costs you the work.** If a hook says no, the worktree and its
+`autopilot/<task-id>` branch are left standing with the changes uncommitted, the hook's output is the
+recorded reason, and `loop` stops — because a hook that rejects one commit rejects the next one too.
+The next run refuses to reuse that worktree rather than bulldozing it.
+
 ## Nothing to do
 
 An empty queue exits `0` immediately: no Claude process spawned, nothing written under `.autopilot/`,
@@ -48,8 +77,8 @@ Node, and the model is only ever spawned when there is real work.
 ```jsonc
 {
   "model": "sonnet",              // and "fallbackModel": "opus"
-  "maxBudgetUsd": 5,              // per task
-  "dailyBudgetUsd": 15,           // checked before spawning anything
+  "maxBudgetUsd": 0,              // per task; 0 = uncapped, the default
+  "dailyBudgetUsd": 0,            // checked before spawning anything; 0 = uncapped
   "timeoutSeconds": 1800,         // per task
   "branch": null,                 // null = whatever is checked out
   "tasksDir": "tasks",            // must be inside the repo — it gets committed
@@ -58,7 +87,12 @@ Node, and the model is only ever spawned when there is real work.
 
   "maxFailures": 3,               // loop: stop after n not-completed in a row
   "sessionBudgetUsd": 0,          // loop: 0 = uncapped
+  "rateLimitPollSeconds": 900,    // loop: retry interval when a limit gives no reset time
+  "maxWaitHours": 6,              // loop: give up after this long waiting on usage limits
   "caffeinate": true,             // loop: false to never hold a power assertion
+
+  "commitType": "chore",          // the type in every commit the runner writes
+  "commitMaxLineChars": 100,      // header and body width, matching commitlint
 
   "sessionContext": true          // false silences the SessionStart queue line
 }
@@ -97,7 +131,8 @@ Useful `run` flags: `--id <id>`, `--dry-run`, `--max-tasks <n>`, `--model <alias
 `--keep-worktree`, `--in-place`, `--verbose`.
 
 Exit codes: `0` done **or nothing to do**, `1` runner error, `2` preflight failed, `3` task blocked,
-`4` already running, `5` daily budget exhausted, `130` interrupted.
+`4` already running, `5` a budget you set ran out or waiting on a usage limit was given up on,
+`130` interrupted.
 
 ## Draining the queue overnight
 
@@ -115,13 +150,25 @@ and the loop moves to the next eligible task — which is the whole difference f
 |---|---|
 | the queue is drained | `0` |
 | `--max-tasks`, `--until` / `--max-hours`, or `--session-budget-usd` is reached | `0` |
-| the daily budget is exhausted | `5` |
+| a daily budget you set is exhausted, or `--max-wait-hours` elapsed waiting on a usage limit | `5` |
 | `--max-failures` tasks in a row come back not-completed (default 3) | `3` |
-| Claude could not run at all, or the queue could not be read | `1` |
+| a commit was rejected by a repo hook, Claude could not run at all, or the queue could not be read | `1` |
 | Ctrl-C | `130` |
 
 A session that drains the queue with two tasks blocked still exits `0`. Eight of ten implemented and
 merged is a good night; the two blocked ones are in the summary and in their own documents.
+
+**Budgets are uncapped by default.** A dollar cap does not stop a task, it truncates one: the model is
+cut off mid-edit, prints no result line, and the run lands as `blocked: the run produced no output`
+with its work discarded. `timeoutSeconds` is the per-task bound that fails cleanly instead. Set
+`maxBudgetUsd`, `dailyBudgetUsd` or `--session-budget-usd` if you want a ceiling anyway.
+
+**Hitting the 5-hour session limit is a pause, not a failure.** When Claude reports a spent usage
+window, `loop` writes nothing — no status, no note, no commit — throws the worktree away, waits for the
+window to reopen, and takes the same task again from a clean base. It reads the reset time out of the
+message when there is one and otherwise retries every `rateLimitPollSeconds`; `--max-wait-hours`
+(default 6) bounds the total, and `--max-wait-hours 0` opts out of waiting altogether. A parked session
+says so in `autopilot status`, so it is not mistaken for a hung one.
 
 **It keeps the Mac awake.** On macOS `loop` re-execs itself under `caffeinate -ims`, holding off idle,
 system and disk sleep for as long as it runs — `--no-caffeinate` or `"caffeinate": false` opts out.

@@ -1,6 +1,6 @@
 {
   "name": "simple-task-manager",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "description": "A task queue that is just markdown files. Numbered task documents in tasks/, a derived index.json of statuses, commands to sync new documents, archive finished ones and plan-then-implement whatever is next, and an autopilot that works the queue unattended in a disposable git worktree, verifying each task before it lands.",
   "author": {
     "name": "Ilyas Serter"

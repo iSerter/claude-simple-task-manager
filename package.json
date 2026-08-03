@@ -1,6 +1,6 @@
 {
   "name": "simple-task-manager",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "private": true,
   "description": "A Claude Code plugin for a task queue that is just markdown files.",
   "license": "MIT",

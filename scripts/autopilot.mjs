@@ -48,8 +48,13 @@ const DEFAULTS = {
   // difference compounds. Override per project, or with --model.
   model: 'sonnet',
   fallbackModel: 'opus',
-  maxBudgetUsd: 5,
-  dailyBudgetUsd: 15,
+  // 0 means uncapped, and uncapped is the default: a dollar cap cuts the model
+  // off mid-edit, which costs the whole run rather than saving the difference.
+  // A truncated task prints no sentinel, so it lands as `blocked: the run
+  // produced no output` with its work thrown away. `timeoutSeconds` is the
+  // per-task bound that survives; the plan's rate-limit wait is the other.
+  maxBudgetUsd: 0,
+  dailyBudgetUsd: 0,
   timeoutSeconds: 1800,
   acceptanceTimeoutSeconds: 600,
   setupTimeoutSeconds: 900,
@@ -58,7 +63,18 @@ const DEFAULTS = {
   // default for a single fire and the wrong one for an overnight session.
   maxFailures: 3,
   sessionBudgetUsd: 0,
+  // loop only. Claude's 5-hour session limit is a pause, not a stop: the loop
+  // waits it out and picks the same task up again. `rateLimitPollSeconds` is
+  // the fallback interval for when the limit message carries no reset time.
+  rateLimitPollSeconds: 900,
+  maxWaitHours: 6,
   caffeinate: true,
+  // Every commit the runner writes is shaped as a conventional commit, because
+  // a repo with commitlint in a commit-msg hook rejects anything else and an
+  // unattended run has nobody to reword it. `chore` is the safe default: valid
+  // everywhere, and it does not trip a release-please style release.
+  commitType: 'chore',
+  commitMaxLineChars: 100,
   // Not autopilot's, but this is the project's one config file: false silences
   // the SessionStart hook for this repo.
   sessionContext: true,
@@ -108,8 +124,8 @@ run options:
   --max-tasks <n>          tasks per invocation (default 1)
   --model <alias>          override the configured model
   --branch <name>          land onto this branch instead of the checked-out one
-  --max-budget-usd <n>     per-task spend cap
-  --daily-budget-usd <n>   per-day spend cap, checked before spawning anything
+  --max-budget-usd <n>     per-task spend cap (0 = uncapped, the default)
+  --daily-budget-usd <n>   per-day spend cap, checked before spawning anything (0 = uncapped)
   --timeout <seconds>      per-task wall clock
   --in-place               work in the checkout instead of a worktree (needs a clean tree)
   --keep-worktree          leave the worktree behind for inspection
@@ -122,14 +138,24 @@ loop options: every run option above, plus
   --until <HH:MM>          stop at the next occurrence of this local time
   --max-hours <n>          stop after this many hours
   --session-budget-usd <n> stop once this session has spent this much
+  --rate-limit-poll <n>    seconds to wait before retrying when the limit message
+                           carries no reset time (default 900)
+  --max-wait-hours <n>     give up after waiting this long in total (default 6)
   --no-caffeinate          do not hold a power assertion (macOS)
 
+Budgets are uncapped by default. A dollar cap cuts the model off mid-edit, and a
+truncated run prints no result line, so it lands as blocked with its work discarded.
+
+Hitting Claude's 5-hour session limit is not a failure: loop waits for the window to
+reset and picks the same task up again, up to --max-wait-hours in total.
+
 exit codes: ${EXIT.ok} done or nothing to do · ${EXIT.error} runner error · ${EXIT.preflight} preflight failed
-            ${EXIT.blocked} task blocked · ${EXIT.locked} already running · ${EXIT.budget} budget exhausted
+            ${EXIT.blocked} task blocked · ${EXIT.locked} already running · ${EXIT.budget} budget or wait exhausted
 
 loop reports ${EXIT.ok} for every bound it was given (queue drained, deadline, --max-tasks,
-session budget), ${EXIT.blocked} when --max-failures stopped it, ${EXIT.budget} when the daily
-budget ran out, and ${EXIT.error} when a task came back still eligible (see "no progress").
+session budget), ${EXIT.blocked} when --max-failures stopped it, ${EXIT.budget} when a budget
+you set ran out or --max-wait-hours elapsed waiting on the rate limit, and ${EXIT.error} when a
+commit was rejected or a task came back still eligible (see "no progress").
 `;
 
 // ---------------------------------------------------------------- utilities
@@ -180,6 +206,16 @@ function parseArgs(argv) {
 function num(value, fallback) {
   const parsed = Number(value);
   return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+// Reasons end up in a commit body, a summary line and a digest table, so a
+// multi-line one is a problem in all three. Hook output is the usual source:
+// lint-staged alone contributes a dozen progress lines to a rejected commit.
+export function oneLine(text, max = 300) {
+  const collapsed = String(text || '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return collapsed.length > max ? `${collapsed.slice(0, max - 1).trimEnd()}…` : collapsed;
 }
 
 function now() {
@@ -708,8 +744,6 @@ function claudeArgs(ctx, flags, prompt) {
     '--no-session-persistence',
     '--model',
     model,
-    '--max-budget-usd',
-    String(num(flags['max-budget-usd'], config.maxBudgetUsd)),
     '--setting-sources',
     config.settingSources,
     '--settings',
@@ -717,11 +751,93 @@ function claudeArgs(ctx, flags, prompt) {
     '--tools',
     config.tools.join(','),
   ];
+  // Omitted rather than passed as 0: `--max-budget-usd 0` is a zero budget, not
+  // an absent one.
+  const budget = num(flags['max-budget-usd'], config.maxBudgetUsd);
+  if (budget > 0) args.push('--max-budget-usd', String(budget));
   if (config.fallbackModel && config.fallbackModel !== model) {
     args.push('--fallback-model', config.fallbackModel);
   }
   if (config.disallowedTools.length) args.push('--disallowed-tools', ...config.disallowedTools);
   return args;
+}
+
+// ------------------------------------------------------------- rate limits
+
+// Claude's 5-hour session window is a pause, not a failure, and the difference
+// matters: treated as a failure it marks a perfectly good task `blocked` and
+// commits that as the truth. There is no machine-readable field for it in the
+// headless payload, so this reads the message the CLI writes.
+//
+// Only unambiguous phrasings are matched. A task about rate limiting will say
+// "rate limit" in its own summary, and waiting five hours on that would be a
+// worse bug than the one this fixes — the caller adds the other half of the
+// guard by consulting this only for a run that did not succeed.
+const RATE_LIMIT_PATTERNS = [
+  // The CLI's own wording: `BPt` maps five_hour to "session limit", seven_day
+  // to "weekly limit", and there are Opus/Sonnet/usage-credit variants.
+  /you'?ve hit your [^.\n]{0,40}\blimit\b/i,
+  /\busage limit reached\b/i,
+  /\bclaude (?:ai )?usage limit\b/i,
+  /"?type"?\s*:\s*"?rate_limit_error"?/i,
+  /\b(?:5-hour|five[- ]hour|session|weekly) limit reached\b/i,
+];
+
+const RATE_LIMIT_LABELS = [
+  [/\bsession limit\b|\b5-hour\b|\bfive[- ]hour\b/i, 'session limit'],
+  [/\bweekly limit\b|\bseven[- ]day\b/i, 'weekly limit'],
+  [/\bopus limit\b/i, 'Opus limit'],
+  [/\bsonnet limit\b/i, 'Sonnet limit'],
+  [/\busage credit limit\b/i, 'usage credit limit'],
+];
+
+// The next occurrence of a local wall-clock time — 3pm at 4pm means tomorrow.
+export function nextClockTime(hours, minutes, from = new Date()) {
+  const at = new Date(from.getTime());
+  at.setHours(hours, minutes, 0, 0);
+  if (at.getTime() <= from.getTime()) at.setDate(at.getDate() + 1);
+  return at.getTime();
+}
+
+// Seconds since the epoch, or null when the message does not say. Null is a
+// normal answer, not a parse failure: the caller falls back to polling.
+export function parseResetAt(text, now = Date.now()) {
+  const s = String(text);
+
+  // `Claude AI usage limit reached|1780000000`, and the unified reset header.
+  const epoch = s.match(/(?:\||reset[a-z_]*["'\s:=-]{0,12})(\d{10,13})\b/i);
+  if (epoch) {
+    const value = Number(epoch[1]);
+    const seconds = value > 1e12 ? Math.round(value / 1000) : value;
+    // A timestamp in the past is a stale echo, not a window to wait for.
+    if (seconds * 1000 > now) return seconds;
+  }
+
+  const duration = s.match(/resets?\s+in\s+(\d+)\s*(m|min|mins|minutes?|h|hr|hrs|hours?)\b/i);
+  if (duration) {
+    const scale = /^h/i.test(duration[2]) ? 3600 : 60;
+    return Math.round(now / 1000) + Number(duration[1]) * scale;
+  }
+
+  const clock = s.match(/resets?(?:\s+at)?\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?/i);
+  if (clock) {
+    let hours = Number(clock[1]);
+    const minutes = Number(clock[2] || 0);
+    const meridiem = (clock[3] || '').toLowerCase();
+    if (meridiem === 'pm' && hours < 12) hours += 12;
+    if (meridiem === 'am' && hours === 12) hours = 0;
+    if (hours <= 23 && minutes <= 59) return Math.round(nextClockTime(hours, minutes, new Date(now)) / 1000);
+  }
+
+  return null;
+}
+
+export function parseRateLimit(text, now = Date.now()) {
+  if (!text) return null;
+  const s = String(text);
+  if (!RATE_LIMIT_PATTERNS.some((pattern) => pattern.test(s))) return null;
+  const label = RATE_LIMIT_LABELS.find(([pattern]) => pattern.test(s));
+  return { limited: true, label: label ? label[1] : 'usage limit', resetsAt: parseResetAt(s, now) };
 }
 
 function invokeClaude(ctx, flags, prompt, cwd) {
@@ -730,6 +846,7 @@ function invokeClaude(ctx, flags, prompt, cwd) {
   const started = Date.now();
   const result = run('claude', claudeArgs(ctx, flags, prompt), { cwd, timeout });
   const payload = parseJsonLoose(result.stdout);
+  const text = payload?.result || '';
   return {
     ok: result.code === 0 && payload && payload.is_error !== true,
     timedOut: result.timedOut,
@@ -738,9 +855,10 @@ function invokeClaude(ctx, flags, prompt, cwd) {
     costUsd: payload?.total_cost_usd || 0,
     turns: payload?.num_turns || 0,
     denials: payload?.permission_denials || [],
-    text: payload?.result || '',
+    text,
     raw: payload,
     stderr: result.stderr.slice(-4000),
+    rateLimit: parseRateLimit(`${text}\n${result.stderr}`),
   };
 }
 
@@ -816,8 +934,21 @@ function createWorktree(ctx, task, baseSha, targetBranch) {
   const branch = `autopilot/${task.id}`;
   const dir = path.join(ctx.stateDir, 'wt', task.id);
 
-  // A previous crash can leave both behind; neither is precious.
-  if (fs.existsSync(dir)) git(['worktree', 'remove', '--force', dir], ctx.repoRoot);
+  // A previous crash can leave both behind; neither is precious — unless the
+  // worktree still holds uncommitted work, which is what a commit rejected by
+  // a repo hook leaves standing. `--force` here would delete the very thing
+  // that failure was careful to keep.
+  if (fs.existsSync(dir)) {
+    if (isDirty(dir)) {
+      return {
+        ok: false,
+        reason:
+          `${path.relative(ctx.repoRoot, dir)} still holds uncommitted work from an earlier run — ` +
+          `commit or discard it, then remove the worktree (\`git worktree remove ${path.relative(ctx.repoRoot, dir)}\`)`,
+      };
+    }
+    git(['worktree', 'remove', '--force', dir], ctx.repoRoot);
+  }
   git(['worktree', 'prune'], ctx.repoRoot);
   if (gitLine(['rev-parse', '--verify', '--quiet', branch], ctx.repoRoot)) {
     // Unless it is carrying work. A task that finished but could not
@@ -855,18 +986,105 @@ function removeWorktree(ctx, dir) {
 
 // ------------------------------------------------------------- landing work
 
+// Commits are shaped as conventional commits because a repo that runs
+// commitlint from a commit-msg hook rejects anything else, and an unattended
+// run has nobody to reword it. The old `<id>: <title>` header failed four rules
+// at once (no type, no subject, over-long header, over-long body), and a
+// rejected commit used to take the whole implementation with it.
+//
+// A repo without commitlint gets a tidier message for free, so this is not
+// opt-in: the shape is always conventional and only the type is configurable.
+
+// `67 — Retry the results email…` -> `retry the results email…`. The number is
+// already the scope, and a capitalised first word trips `subject-case`.
+export function conventionalSubject(title) {
+  let subject = String(title || '')
+    .replace(/^\s*\d+\s*[—–\-:.]\s*/, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/\.+$/, '');
+  const first = subject.split(' ')[0] || '';
+  // Leave `NurtureCron` or `API` alone — lowercasing an identifier makes the
+  // subject wrong, and neither reads as sentence-case to commitlint anyway.
+  if (!/[A-Z_.]/.test(first.slice(1)) && !/^[A-Z]+$/.test(first)) {
+    subject = subject.charAt(0).toLowerCase() + subject.slice(1);
+  }
+  return subject;
+}
+
+export function commitHeader(type, scope, subject, max = 100) {
+  const prefix = scope ? `${type}(${scope}): ` : `${type}: `;
+  const room = max - prefix.length;
+  if (room < 1) return `${prefix}${subject}`.slice(0, max);
+  if (subject.length <= room) return `${prefix}${subject}`;
+  const cut = subject.slice(0, room);
+  const space = cut.lastIndexOf(' ');
+  // Only break at a word if that leaves most of the room used; otherwise a
+  // long first word would shrink the subject to nothing.
+  return `${prefix}${(space > room * 0.6 ? cut.slice(0, space) : cut).trimEnd()}`;
+}
+
+// commitlint caps body lines too. A token longer than the width (a URL, a long
+// backticked identifier) goes on its own line rather than being broken: an
+// unreadable body is worse than one over-long line.
+export function wrapBody(text, width = 100) {
+  const out = [];
+  for (const line of String(text).split('\n')) {
+    if (line.length <= width) {
+      out.push(line);
+      continue;
+    }
+    let current = '';
+    for (const word of line.split(' ')) {
+      if (!current) current = word;
+      else if (`${current} ${word}`.length <= width) current += ` ${word}`;
+      else {
+        out.push(current);
+        current = word;
+      }
+    }
+    if (current) out.push(current);
+  }
+  return out.join('\n');
+}
+
+export function buildCommitMessage(task, message, model, options = {}) {
+  const type = options.type || 'chore';
+  const width = options.width || 100;
+  const scope = task.number ? `task-${task.number}` : String(task.id || '').slice(0, 20);
+  const header = commitHeader(type, scope, conventionalSubject(task.title), width);
+  const attribution = model
+    ? `Implemented by simple-task-manager autopilot (${model}).`
+    : 'Recorded by simple-task-manager.';
+  return [
+    header,
+    '',
+    wrapBody(String(message).trim(), width),
+    '',
+    `Task: ${task.id}`,
+    '',
+    attribution,
+    '',
+    'Co-Authored-By: Claude <noreply@anthropic.com>',
+  ].join('\n');
+}
+
 function commitWorkspace(ctx, workspace, task, paths, message, model) {
   const add = paths === 'all' ? ['add', '-A'] : ['add', '--', ...paths];
   if (git(add, workspace).code !== 0) return { ok: false, reason: 'git add failed' };
   if (!git(['diff', '--cached', '--quiet'], workspace).code) {
-    return { ok: false, reason: 'nothing to commit' };
+    return { ok: false, reason: 'nothing to commit', empty: true };
   }
-  const attribution = model
-    ? `Implemented by simple-task-manager autopilot (${model}).`
-    : 'Recorded by simple-task-manager.';
-  const body = `${task.id}: ${task.title}\n\n${message}\n\n${attribution}\n\nCo-Authored-By: Claude <noreply@anthropic.com>`;
+  const body = buildCommitMessage(task, message, model, {
+    type: ctx.config.commitType,
+    width: num(ctx.config.commitMaxLineChars, 100),
+  });
   const result = git(['commit', '--quiet', '-m', body], workspace);
-  if (result.code !== 0) return { ok: false, reason: result.stderr.trim() || 'git commit failed' };
+  if (result.code !== 0) {
+    // A commit-msg or pre-commit hook writes its complaint to either stream,
+    // and the complaint is the whole diagnosis.
+    return { ok: false, reason: oneLine(`${result.stdout}\n${result.stderr}`) || 'git commit failed' };
+  }
   return { ok: true, sha: gitLine(['rev-parse', 'HEAD'], workspace) };
 }
 
@@ -1031,6 +1249,22 @@ function runOne(ctx, task, flags) {
         return record;
       }
 
+      // A spent 5-hour window is a pause, not a verdict on the task. Checked
+      // before the "did not run" test below, which has the same signature
+      // (no cost, no output, non-zero exit) and would file it as a runner
+      // error. Nothing is written: no status, no note, no commit, and the
+      // worktree goes away — so the checkout still calls the task `pending`
+      // and the retry after the reset starts from a clean base.
+      if (!invocation.ok && invocation.rateLimit) {
+        record.status = 'rate-limited';
+        record.rateLimit = invocation.rateLimit;
+        record.reason = invocation.rateLimit.resetsAt
+          ? `${invocation.rateLimit.label} reached — resets ${clockOf(new Date(invocation.rateLimit.resetsAt * 1000))}`
+          : `${invocation.rateLimit.label} reached — no reset time given`;
+        restore();
+        return record;
+      }
+
       // A run that produced no output, no cost and a failure exit did not do
       // any work — an expired token, a bad model alias, a rate limit. That is a
       // runner error, not a blocked task. Without this the sentinel parser reads
@@ -1098,8 +1332,8 @@ function runOne(ctx, task, flags) {
     const paths = record.status === 'completed' ? 'all' : [ctx.tasksRel];
     const message =
       record.status === 'completed'
-        ? `${record.reason}\n\nVerified: ${describeVerification(record.verification)}`
-        : `blocked: ${record.reason}`;
+        ? `${oneLine(record.reason)}\n\nVerified: ${describeVerification(record.verification)}`
+        : `blocked: ${oneLine(record.reason)}`;
     const commit = commitWorkspace(
       ctx,
       workspace,
@@ -1109,11 +1343,26 @@ function runOne(ctx, task, flags) {
       record.skippedSpawn ? null : flags.model || ctx.config.model,
     );
     if (!commit.ok) {
-      record.reason = `${record.reason} (${commit.reason})`;
-      if (worktree && !flags['keep-worktree']) {
-        removeWorktree(ctx, workspace);
-        git(['branch', '-D', worktree.branch], ctx.repoRoot);
+      // "nothing to commit" means there was nothing to keep. Anything else is a
+      // hook saying no to work that exists only in this worktree, so throwing
+      // the worktree away would destroy it — which is exactly how three
+      // verified implementations were lost to a commitlint rule. Keep the
+      // worktree and its branch and say where they are.
+      if (commit.empty || !worktree) {
+        record.reason = `${oneLine(record.reason)} (${commit.reason})`;
+        if (worktree && !flags['keep-worktree']) {
+          removeWorktree(ctx, workspace);
+          git(['branch', '-D', worktree.branch], ctx.repoRoot);
+        }
+        return record;
       }
+      ACTIVE_WORKTREE = null;
+      record.status = 'error';
+      record.commitFailed = true;
+      record.keptWorktree = path.relative(ctx.repoRoot, workspace);
+      record.reason =
+        `commit rejected: ${commit.reason} — the work is kept in ${record.keptWorktree} ` +
+        `on ${worktree.branch}`;
       return record;
     }
     record.commit = commit.sha;
@@ -1232,6 +1481,13 @@ function cmdRun(flags) {
     const landed = record.landed ? ` · ${record.landed}` : '';
     note(`  ${record.status}${landed} — ${record.reason || ''}`);
 
+    // A single fire is a scheduler's fire: it must hand control back rather
+    // than hold the lock for five hours. The task is untouched, so the next
+    // fire picks it up — by which time the window has usually reopened.
+    if (record.status === 'rate-limited') {
+      exitCode = EXIT.budget;
+      break;
+    }
     if (record.status !== 'completed') {
       exitCode = record.status === 'blocked' ? EXIT.blocked : EXIT.error;
       break;
@@ -1297,10 +1553,7 @@ export function resolveDeadline(flags) {
     if (!match) die('--until needs a local time like 07:00');
     const [, hh, mm] = match;
     if (Number(hh) > 23 || Number(mm) > 59) die(`--until ${flags.until} is not a time`);
-    const at = new Date();
-    at.setHours(Number(hh), Number(mm), 0, 0);
-    if (at.getTime() <= Date.now()) at.setDate(at.getDate() + 1);
-    limits.push(at.getTime());
+    limits.push(nextClockTime(Number(hh), Number(mm)));
   }
   return limits.length ? Math.min(...limits) : null;
 }
@@ -1339,6 +1592,44 @@ function humanDuration(ms) {
   const minutes = Math.round(ms / 60000);
   const hours = Math.floor(minutes / 60);
   return hours ? `${hours}h ${String(minutes % 60).padStart(2, '0')}m` : `${minutes}m`;
+}
+
+// Slept in short chunks through /bin/sleep rather than one long block. The
+// whole runner is synchronous, so a five-hour `Atomics.wait` would swallow
+// Ctrl-C for five hours; a child process dies with the foreground process
+// group, spawnSync returns, and Node's signal handler runs at the top of the
+// next chunk. The lock carries `waitingUntil` so `status` in another terminal
+// says why nothing is happening.
+function sleepUntil(ctx, until, label) {
+  const total = until - Date.now();
+  if (total <= 0) return;
+  note(`  ${label} reached — waiting ${humanDuration(total)}, until ${clockOf(new Date(until))}`);
+  updateLock(ctx, { waitingUntil: new Date(until).toISOString(), waitingFor: label });
+
+  // Falls back to blocking the thread outright if `sleep` cannot be spawned —
+  // a minimal PATH under launchd, say. Without this the loop below would spin
+  // at full CPU for as long as the window lasts.
+  const block = new Int32Array(new SharedArrayBuffer(4));
+  let canSpawnSleep = true;
+
+  let announced = Date.now();
+  while (Date.now() < until) {
+    const chunkMs = Math.min(30_000, until - Date.now());
+    if (canSpawnSleep) {
+      const slept = run('sleep', [String(Math.ceil(chunkMs / 1000))]);
+      if (slept.spawnError) {
+        debug(`sleep is not available (${slept.spawnError.message}) — waiting in-process`);
+        canSpawnSleep = false;
+      }
+    }
+    if (!canSpawnSleep) Atomics.wait(block, 0, 0, chunkMs);
+    if (Date.now() - announced >= 300_000 && Date.now() < until) {
+      announced = Date.now();
+      note(`  still waiting — ${humanDuration(until - Date.now())} to go`);
+    }
+  }
+  updateLock(ctx, { waitingUntil: null, waitingFor: null });
+  note('  resuming');
 }
 
 function clockOf(date) {
@@ -1385,6 +1676,19 @@ function printSessionSummary(session) {
   group('blocked', session.blocked.map((r) => `${r.id} (${r.reason || 'no reason recorded'})`));
   group('errors', session.errors.map((r) => `${r.id} (${r.reason || 'no reason recorded'})`));
   group('unmerged', session.unmerged.map((r) => `${r.worktreeBranch} did not fast-forward`));
+  // Uncommitted work living in a worktree is the one outcome that needs a
+  // person, so it gets its own group rather than a line inside `errors`.
+  group(
+    'kept',
+    (session.kept || []).map((r) => `${r.keptWorktree} on ${r.worktreeBranch} — commit rejected, not lost`),
+  );
+
+  if (session.waitedMs) {
+    lines.push(
+      `  ${'waited'.padEnd(10)} ${String(session.waits.length).padEnd(3)} ` +
+        `${humanDuration(session.waitedMs)} total on usage limits`,
+    );
+  }
 
   lines.push('');
   lines.push(`stopped: ${session.stop?.reason || 'unknown'}${session.stop?.detail ? ` — ${session.stop.detail}` : ''}`);
@@ -1405,6 +1709,9 @@ function writeSessionRecord(ctx, session) {
     blocked: session.blocked.map((r) => ({ id: r.id, reason: r.reason })),
     errors: session.errors.map((r) => ({ id: r.id, reason: r.reason })),
     unmerged: session.unmerged.map((r) => r.worktreeBranch),
+    kept: (session.kept || []).map((r) => ({ id: r.id, worktree: r.keptWorktree, branch: r.worktreeBranch })),
+    waits: session.waits || [],
+    waitedMs: session.waitedMs || 0,
   };
   writeJson(path.join(ctx.stateDir, 'sessions', `${stamp()}.json`), record);
   appendLog(
@@ -1446,6 +1753,12 @@ function cmdLoop(flags) {
   const dailyBudget = num(flags['daily-budget-usd'], ctx.config.dailyBudgetUsd);
   const perTaskBudget = num(flags['max-budget-usd'], ctx.config.maxBudgetUsd);
   const sessionBudget = num(flags['session-budget-usd'], ctx.config.sessionBudgetUsd);
+  // Floored at a second rather than at something polite: the default is 15
+  // minutes, and a smaller value can only arrive by being typed. `--max-wait-hours`
+  // is what actually bounds the retrying.
+  const pollSeconds = Math.max(1, num(flags['rate-limit-poll'], ctx.config.rateLimitPollSeconds));
+  const maxWaitMs = Math.max(0, num(flags['max-wait-hours'], ctx.config.maxWaitHours)) * 3600 * 1000;
+  const perTaskMs = num(flags.timeout, ctx.config.timeoutSeconds) * 1000;
 
   const eligible = openCount(ctx);
   const spentToday = ledgerFor(ctx).costUsd;
@@ -1453,17 +1766,23 @@ function cmdLoop(flags) {
   const worstCase = eligible * perTaskBudget;
 
   const notePlan = () => {
+    const cap = perTaskBudget > 0 ? `up to $${perTaskBudget.toFixed(2)} per task` : 'no per-task spend cap';
     note(`autopilot loop — ${eligible} eligible task(s) onto ${targetBranch}`);
-    note(`  model ${flags.model || ctx.config.model} · up to $${perTaskBudget.toFixed(2)} per task`);
+    note(`  model ${flags.model || ctx.config.model} · ${cap} · ${humanDuration(perTaskMs)} per task`);
     if (deadline) note(`  until ${clockOf(new Date(deadline))} (${humanDuration(deadline - Date.now())} from now)`);
     if (maxTasks !== Infinity) note(`  at most ${maxTasks} task(s)`);
     note(`  stops after ${maxFailures} task(s) in a row come back not-completed`);
     if (sessionBudget > 0) note(`  session cap $${sessionBudget.toFixed(2)}`);
+    note(
+      maxWaitMs > 0
+        ? `  waits out a usage limit, up to ${humanDuration(maxWaitMs)} in total`
+        : '  stops rather than waiting if a usage limit is reached (--max-wait-hours 0)',
+    );
 
     // The failure mode this catches is finding at 8am that it stopped after
     // three tasks because the daily cap was set for a 90-minute scheduler
     // rather than for a night.
-    if (dailyBudget > 0 && worstCase > headroom) {
+    if (dailyBudget > 0 && perTaskBudget > 0 && worstCase > headroom) {
       note(
         `  ! ${eligible} task(s) could cost up to $${worstCase.toFixed(2)}, but only $${headroom.toFixed(2)} of ` +
           `today's $${dailyBudget.toFixed(2)} budget is left — raise dailyBudgetUsd or pass --daily-budget-usd ` +
@@ -1502,6 +1821,8 @@ function cmdLoop(flags) {
             deadline: deadline ? new Date(deadline).toISOString() : null,
             sessionBudgetUsd: sessionBudget || null,
             dailyBudgetUsd: dailyBudget || null,
+            maxBudgetUsd: perTaskBudget || null,
+            maxWaitHours: maxWaitMs / 3600 / 1000,
           },
           spentToday,
           caffeinate:
@@ -1535,6 +1856,9 @@ function cmdLoop(flags) {
     blocked: [],
     errors: [],
     unmerged: [],
+    kept: [],
+    waits: [],
+    waitedMs: 0,
     costUsd: 0,
     stop: null,
     summarized: false,
@@ -1567,7 +1891,6 @@ function cmdLoop(flags) {
     // `timeoutSeconds` long, so starting one ten minutes before the deadline
     // buys an overrun or a wasted spawn. The session may therefore finish up to
     // one timeout early.
-    const perTaskMs = num(flags.timeout, ctx.config.timeoutSeconds) * 1000;
     if (deadline && Date.now() + perTaskMs >= deadline) {
       session.stop = {
         reason: 'deadline',
@@ -1657,6 +1980,48 @@ function cmdLoop(flags) {
     lastRecord = record;
     session.costUsd += record.costUsd || 0;
 
+    // ---- a spent usage window: wait for it, then take the same task again
+    if (record.status === 'rate-limited') {
+      // The attempt did not happen, so it must not be counted as one — neither
+      // against `attempted`, which would retire the task for the session, nor
+      // against `consecutiveFailures`, which would read a five-hour pause as
+      // three broken tasks.
+      attempted.delete(task.id);
+      const resetsAt = record.rateLimit?.resetsAt;
+      // A minute past the reset, because a window that reopens on the second
+      // is a window the next request arrives just before.
+      const waitMs = resetsAt
+        ? Math.max(60_000, resetsAt * 1000 - Date.now() + 60_000)
+        : pollSeconds * 1000;
+      const until = Date.now() + waitMs;
+
+      noteProgress(session, task, record);
+      if (session.waitedMs + waitMs > maxWaitMs) {
+        session.stop = {
+          reason: 'rate-limit',
+          code: EXIT.budget,
+          detail:
+            `${record.rateLimit?.label || 'usage limit'} reached and waiting it out would pass ` +
+            `--max-wait-hours (${humanDuration(session.waitedMs)} waited already)`,
+        };
+        break;
+      }
+      if (deadline && until + perTaskMs >= deadline) {
+        session.stop = {
+          reason: 'deadline',
+          code: EXIT.ok,
+          detail: `${record.rateLimit?.label || 'usage limit'} does not reset in time for another task`,
+        };
+        break;
+      }
+
+      session.waits.push({ id: task.id, waitMs, resetsAt: resetsAt || null });
+      appendLog(ctx, `rate-limit wait=${Math.round(waitMs / 1000)}s task=${task.id}`);
+      sleepUntil(ctx, until, record.rateLimit?.label || 'usage limit');
+      session.waitedMs += waitMs;
+      continue;
+    }
+
     if (record.status === 'completed') {
       session.completed.push(record);
       consecutiveFailures = 0;
@@ -1668,6 +2033,7 @@ function cmdLoop(flags) {
       if (!record.skippedSpawn) consecutiveFailures += 1;
     }
     if (record.landed === 'branch-only' && record.worktreeBranch) session.unmerged.push(record);
+    if (record.commitFailed) session.kept.push(record);
 
     // Claude failing to run at all is not going to fix itself, and on the very
     // first task it means the session never had a chance — stop now rather than
@@ -1675,6 +2041,15 @@ function cmdLoop(flags) {
     if (record.claudeFailed && session.completed.length === 0) {
       noteProgress(session, task, record);
       session.stop = { reason: 'claude did not run', code: EXIT.error, detail: record.reason };
+      break;
+    }
+
+    // A hook that rejects one commit rejects the next one too, and every task
+    // after this would do its work and then be unable to keep it. Stop while
+    // exactly one worktree is left standing for you to look at.
+    if (record.commitFailed) {
+      noteProgress(session, task, record);
+      session.stop = { reason: 'commit rejected', code: EXIT.error, detail: record.reason };
       break;
     }
 
@@ -1794,6 +2169,11 @@ function describeRunning(lock) {
   if (lock.mode !== 'loop') return head;
   const parts = [`${lock.tasksDone || 0} done`];
   if (lock.currentTask) parts.push(`on ${lock.currentTask}`);
+  // Otherwise a loop parked on a five-hour reset is indistinguishable from a
+  // hung one, and the natural response to that is to kill it.
+  if (lock.waitingUntil) {
+    parts.push(`waiting on the ${lock.waitingFor || 'usage limit'} until ${lock.waitingUntil.slice(11, 16)}`);
+  }
   parts.push(`$${(lock.costUsd || 0).toFixed(2)}`);
   return `${head} · ${parts.join(' · ')}`;
 }
@@ -1877,17 +2257,28 @@ function writeDigest(ctx) {
     '',
   ];
 
+  // runs is newest-first, so the first entry per task is its current state.
+  const latest = new Map();
+  for (const record of runs) if (!latest.has(record.id)) latest.set(record.id, record);
+
   if (branches.length) {
     lines.push('## Waiting for you', '');
     for (const branch of branches) {
-      lines.push(`- \`${branch}\` did not fast-forward. Review it, then \`git merge ${branch}\`.`);
+      // A branch left by a rejected commit carries nothing: the work is sitting
+      // uncommitted in the worktree, and `git merge` on it would be a no-op.
+      const record = latest.get(branch.replace(/^autopilot\//, ''));
+      if (record?.commitFailed) {
+        lines.push(
+          `- \`${branch}\` — the commit was rejected, so the work is uncommitted in ` +
+            `\`${record.keptWorktree}\`. ${record.reason || ''}`.trimEnd(),
+        );
+      } else {
+        lines.push(`- \`${branch}\` did not fast-forward. Review it, then \`git merge ${branch}\`.`);
+      }
     }
     lines.push('');
   }
 
-  // runs is newest-first, so the first entry per task is its current state.
-  const latest = new Map();
-  for (const record of runs) if (!latest.has(record.id)) latest.set(record.id, record);
   const blocked = [...latest.values()].filter((r) => r.status === 'blocked');
   if (blocked.length) {
     lines.push('## Blocked', '');
@@ -2021,7 +2412,11 @@ function cmdDoctor(flags) {
   check('not already running', !(lock && lock.pid && alive(lock.pid)), lock ? `pid ${lock.pid}` : 'no lock');
   const budget = num(flags['daily-budget-usd'], ctx.config.dailyBudgetUsd);
   const spent = ledgerFor(ctx).costUsd;
-  check('daily budget', budget <= 0 || spent < budget, `$${spent.toFixed(2)} of $${budget.toFixed(2)}`);
+  check(
+    'daily budget',
+    budget <= 0 || spent < budget,
+    budget > 0 ? `$${spent.toFixed(2)} of $${budget.toFixed(2)}` : `uncapped · $${spent.toFixed(2)} spent today`,
+  );
   check('config', true, ctx.config.configPath || `defaults (no ${CONFIG_NAME})`);
 
   // A scheduled job hardcodes the path of the plugin checkout that installed

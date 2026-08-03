@@ -21,6 +21,7 @@ import {
   tasks,
   json,
   git,
+  dirty,
   read,
   write,
   taskDoc,
@@ -77,7 +78,7 @@ describe('run — the happy path', () => {
     assert.equal(result.code, EXIT.ok, result.stderr);
     assert.equal(status(s.repo, '01-example'), 'completed');
     assert.ok(fs.existsSync(path.join(s.repo, 'implemented.txt')), 'the work landed on the branch');
-    assert.match(log(s.repo), /01-example: Example/, 'one commit naming the task');
+    assert.match(log(s.repo), /chore\(task-1\): example/, 'one commit naming the task');
     s.cleanup();
   });
 
@@ -403,7 +404,7 @@ describe('finish — the interactive path', () => {
     const s = scenario({ doc: taskDoc({ acceptance: 'true' }) });
     write(s.repo, 'work.txt', 'x');
     s.ap('finish', '01-example', '--commit');
-    assert.match(log(s.repo), /01-example: Example/);
+    assert.match(log(s.repo), /chore\(task-1\): example/);
     s.cleanup();
   });
 });
@@ -533,7 +534,7 @@ describe('loop', () => {
     run(process.execPath, [AUTOPILOT_CLI, 'loop', '--no-caffeinate'], { cwd: repo, env: stubEnv(bin, home) });
     const commits = git(repo, 'log', '--format=%s', '--reverse').stdout;
     assert.ok(
-      commits.indexOf('01-base') < commits.indexOf('02-dependent'),
+      commits.indexOf('task-1') < commits.indexOf('task-2'),
       'the dependency landed first',
     );
     rm(repo);
@@ -815,5 +816,205 @@ describe('audit-hook', () => {
 
   test('never fails the run on malformed input', () => {
     assert.equal(hook('not json').code, 0);
+  });
+});
+
+// A commit-msg hook that enforces what @commitlint/config-conventional does —
+// the four rules that rejected every commit of an overnight Udeha session and
+// took three finished implementations down with them. Hooks live in the common
+// .git directory, so a linked worktree runs this one too.
+function installCommitlintHook(repo) {
+  const hook = path.join(repo, '.git', 'hooks', 'commit-msg');
+  fs.mkdirSync(path.dirname(hook), { recursive: true });
+  fs.writeFileSync(
+    hook,
+    `#!/bin/sh
+header=$(head -1 "$1")
+echo "$header" | grep -Eq '^(build|chore|ci|docs|feat|fix|perf|refactor|revert|style|test)(\\([a-z0-9._-]+\\))?!?: .+' || {
+  echo "type may not be empty [type-empty]"; echo "subject may not be empty [subject-empty]"; exit 1; }
+[ "\${#header}" -le 100 ] || { echo "header must not be longer than 100 characters [header-max-length]"; exit 1; }
+awk 'length > 100 { found = 1 } END { exit found }' "$1" || {
+  echo "body's lines must not be longer than 100 characters [body-max-line-length]"; exit 1; }
+exit 0
+`,
+  );
+  fs.chmodSync(hook, 0o755);
+}
+
+describe('commits survive a repo that lints them', () => {
+  test('a conventional-commit hook accepts what the runner writes', () => {
+    const s = scenario({
+      doc: taskDoc({
+        title: "67 — Retry the results email instead of stranding the lead in 'pending' before the cron gives up",
+        acceptance: 'test -f implemented.txt',
+      }),
+      stub: {
+        script: 'echo done > implemented.txt',
+        result:
+          'AUTOPILOT_RESULT: completed — added `NurtureCron.retryResults()` plus `EmailService.sendResultsForLead()` and a `results_failed` state, with new tests covering every branch of the retry path',
+      },
+    });
+    installCommitlintHook(s.repo);
+
+    const result = s.ap('run');
+
+    assert.equal(result.code, EXIT.ok, result.stderr);
+    assert.equal(status(s.repo, '01-example'), 'completed');
+    const subject = git(s.repo, 'log', '-1', '--format=%s').stdout.trim();
+    assert.match(subject, /^chore\(task-1\): retry the results email/);
+    assert.ok(subject.length <= 100, `${subject.length} chars`);
+    const body = git(s.repo, 'log', '-1', '--format=%B').stdout;
+    assert.ok(body.split('\n').every((l) => l.length <= 100), 'every body line within 100');
+    s.cleanup();
+  });
+
+  // The regression that cost three nights of work: the commit failed, and the
+  // runner responded by deleting the worktree and the branch.
+  test('a rejected commit keeps the work instead of deleting it', () => {
+    const s = scenario({ stub: { script: 'echo work > implemented.txt' } });
+    const hook = path.join(s.repo, '.git', 'hooks', 'commit-msg');
+    fs.mkdirSync(path.dirname(hook), { recursive: true });
+    fs.writeFileSync(hook, '#!/bin/sh\necho "husky - commit-msg script failed" >&2\nexit 1\n');
+    fs.chmodSync(hook, 0o755);
+
+    const result = s.ap('run');
+
+    assert.equal(result.code, EXIT.error, 'a rejected commit is a runner error');
+    const worktree = path.join(s.repo, '.autopilot', 'wt', '01-example');
+    assert.ok(fs.existsSync(path.join(worktree, 'implemented.txt')), 'the work is still there');
+    assert.match(
+      git(s.repo, 'branch', '--list', 'autopilot/01-example').stdout,
+      /autopilot\/01-example/,
+      'the branch is still there',
+    );
+    const record = JSON.parse(
+      fs.readFileSync(
+        path.join(s.repo, '.autopilot', 'runs', fs.readdirSync(path.join(s.repo, '.autopilot', 'runs'))[0]),
+        'utf8',
+      ),
+    );
+    assert.equal(record.commitFailed, true);
+    assert.match(record.reason, /commit rejected/);
+    assert.match(record.reason, /husky/, 'the hook output is the diagnosis');
+    // And the next run must not quietly bulldoze it.
+    assert.match(s.ap('run').stderr, /still holds uncommitted work/);
+    s.cleanup();
+  });
+
+  test('loop stops on a rejected commit rather than losing every task in turn', () => {
+    const s = scenario({ stub: { script: 'echo work > implemented.txt' } });
+    write(s.repo, 'tasks/02-second.md', taskDoc({ id: '02-second', title: 'Second' }));
+    tasks(s.repo, 'sync');
+    git(s.repo, 'add', '-A');
+    git(s.repo, 'commit', '-qm', 'a second task');
+    const hook = path.join(s.repo, '.git', 'hooks', 'commit-msg');
+    fs.mkdirSync(path.dirname(hook), { recursive: true });
+    fs.writeFileSync(hook, '#!/bin/sh\nexit 1\n');
+    fs.chmodSync(hook, 0o755);
+
+    const result = s.ap('loop', '--no-caffeinate');
+
+    assert.equal(result.code, EXIT.error);
+    assert.match(result.stdout, /stopped: commit rejected/);
+    assert.match(result.stdout, /kept/, 'the summary says where the work is');
+    assert.equal(status(s.repo, '02-second'), 'pending', 'the second task was never attempted');
+    s.cleanup();
+  });
+});
+
+// A stub that reports a spent usage window on its first `n` invocations and
+// works afterwards. The counter lives in a file because each invocation is a
+// fresh process.
+function makeRateLimitedStub(binDir, { limitedRuns = 1, message = "You've hit your session limit" } = {}) {
+  fs.mkdirSync(binDir, { recursive: true });
+  const counter = path.join(binDir, 'calls');
+  const limited = JSON.stringify({
+    type: 'result',
+    is_error: true,
+    result: message,
+    total_cost_usd: 0,
+    num_turns: 0,
+    permission_denials: [],
+  });
+  const ok = JSON.stringify({
+    type: 'result',
+    is_error: false,
+    result: 'AUTOPILOT_RESULT: completed — did the thing',
+    total_cost_usd: 0.01,
+    num_turns: 3,
+    permission_denials: [],
+  });
+  const file = path.join(binDir, 'claude');
+  fs.writeFileSync(
+    file,
+    `#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = "--version" ]; then echo "0.0.0-test"; exit 0; fi
+done
+n=$(cat '${counter}' 2>/dev/null || echo 0)
+n=$((n + 1))
+echo "$n" > '${counter}'
+if [ "$n" -le ${limitedRuns} ]; then
+  cat <<'STM_LIMITED_EOF'
+${limited}
+STM_LIMITED_EOF
+  exit 1
+fi
+echo implemented > implemented.txt
+cat <<'STM_OK_EOF'
+${ok}
+STM_OK_EOF
+exit 0
+`,
+  );
+  fs.chmodSync(file, 0o755);
+  return counter;
+}
+
+describe('loop waits out a usage limit instead of failing the task', () => {
+  test('the window reopens and the same task is taken again', () => {
+    const s = scenario();
+    const counter = makeRateLimitedStub(s.bin, { limitedRuns: 1 });
+
+    const result = s.ap('loop', '--no-caffeinate', '--rate-limit-poll', '1', '--max-wait-hours', '1');
+
+    assert.equal(result.code, EXIT.ok, result.stderr);
+    assert.equal(Number(fs.readFileSync(counter, 'utf8').trim()), 2, 'claude was called twice');
+    assert.equal(status(s.repo, '01-example'), 'completed', 'the task landed on the retry');
+    assert.match(result.stderr, /session limit reached — waiting/);
+    assert.match(result.stdout, /waited/);
+    s.cleanup();
+  });
+
+  // Waiting must not be mistaken for an attempt: the task stays pending, no
+  // note is appended, and nothing is committed on its behalf.
+  test('a wait leaves the task untouched and does not count as a failure', () => {
+    const s = scenario();
+    makeRateLimitedStub(s.bin, { limitedRuns: 99 });
+    const before = log(s.repo);
+
+    const result = s.ap(
+      'loop', '--no-caffeinate', '--rate-limit-poll', '1', '--max-wait-hours', '0.0006',
+    );
+
+    assert.equal(result.code, EXIT.budget, 'exhausted waiting is a budget-shaped stop');
+    assert.match(result.stdout, /stopped: rate-limit/);
+    assert.equal(status(s.repo, '01-example'), 'pending', 'still eligible for the next session');
+    assert.equal(log(s.repo), before, 'nothing was committed');
+    assert.doesNotMatch(read(s.repo, 'tasks/01-example.md'), /autopilot 20/, 'no blocker note');
+    assert.equal(dirty(s.repo), '', 'the checkout is clean');
+    s.cleanup();
+  });
+
+  test('--max-wait-hours 0 opts out of waiting entirely', () => {
+    const s = scenario();
+    makeRateLimitedStub(s.bin, { limitedRuns: 99 });
+
+    const result = s.ap('loop', '--no-caffeinate', '--max-wait-hours', '0');
+
+    assert.equal(result.code, EXIT.budget);
+    assert.match(result.stdout, /stopped: rate-limit/);
+    assert.equal(status(s.repo, '01-example'), 'pending');
+    s.cleanup();
   });
 });
