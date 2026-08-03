@@ -76,7 +76,7 @@ Node, and the model is only ever spawned when there is real work.
 
 ```jsonc
 {
-  "model": "sonnet",              // and "fallbackModel": "opus"
+  "model": "opus",                // and "fallbackModel": "sonnet"
   "maxBudgetUsd": 0,              // per task; 0 = uncapped, the default
   "dailyBudgetUsd": 0,            // checked before spawning anything; 0 = uncapped
   "timeoutSeconds": 1800,         // per task

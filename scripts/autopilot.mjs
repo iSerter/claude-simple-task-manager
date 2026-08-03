@@ -44,10 +44,11 @@ const BOOLEAN_FLAGS = new Set([
 ]);
 
 const DEFAULTS = {
-  // Sonnet by default: this runs unattended every 90 minutes and the cost
-  // difference compounds. Override per project, or with --model.
-  model: 'sonnet',
-  fallbackModel: 'opus',
+  // Opus by default: this runs unattended, so a task it gets right on the first
+  // pass is worth more than the per-token difference. Sonnet is the fallback for
+  // when Opus is unavailable. Override per project, or with --model.
+  model: 'opus',
+  fallbackModel: 'sonnet',
   // 0 means uncapped, and uncapped is the default: a dollar cap cuts the model
   // off mid-edit, which costs the whole run rather than saving the difference.
   // A truncated task prints no sentinel, so it lands as `blocked: the run
