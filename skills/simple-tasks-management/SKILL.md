@@ -98,7 +98,7 @@ Rules for the body:
 - **Capture what would otherwise be lost.** The constraint the user mentioned in passing, the
   approach already rejected, the reason the obvious fix is wrong — that context is the whole value
   of writing it down.
-- **Keep it under ~60 lines.** Longer means it is two tasks.
+- **Keep it under ~120 lines.** Longer means it is two tasks.
 - Set `dependsOn` when order genuinely matters. `next` will not hand out a task whose dependencies
   are unfinished, so a wrong dependency stalls the queue.
 
